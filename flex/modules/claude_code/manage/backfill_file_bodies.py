@@ -129,8 +129,10 @@ def _extract_from_jsonl(args):
 
 def backfill(conn: sqlite3.Connection, dry_run: bool = False, limit: int = 0):
     """Parallel extract from JSONLs, then batch insert sub-chunks."""
-    from flex.modules.claude_code.compile.worker import find_jsonl
-    from flex.compile.chunkers import chunk_file_body, MIN_BODY_SIZE, MAX_BODY_SIZE
+    from flex.modules.claude_code.compile.worker import (
+        find_jsonl, record_ingest_debt_reason,
+    )
+    from flex.compile.chunkers import chunk_file_body, max_body_size
 
     cur = conn.cursor()
 
@@ -206,8 +208,12 @@ def backfill(conn: sqlite3.Connection, dry_run: bool = False, limit: int = 0):
         clean = _strip_line_numbers(raw_clean) if tool_name == 'Read' else raw_clean
 
         # Size gate
-        if len(clean) < MIN_BODY_SIZE or len(clean) > MAX_BODY_SIZE:
+        if (max_body_size() is not None and len(clean) > max_body_size()):
             skipped_size += 1
+            record_ingest_debt_reason(
+                conn, session_id, 'file_body_skipped', chunk_id,
+                f"body_over_declared_limit: {target_file} is {len(clean)} "
+                f"chars, FLEX_FILE_BODY_MAX_CHARS={max_body_size()}")
             continue
 
         # Content-hash dedup

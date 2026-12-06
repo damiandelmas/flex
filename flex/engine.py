@@ -45,6 +45,26 @@ def _encode_with_owner(name: str, embedder, text, **kwargs):
         else:
             # Bounded: a steady query stream delays a drain slice, never starves it.
             _query_cv.wait_for(lambda: _query_waiting == 0, timeout=10)
+    def _let_queries_in():
+        # Between two window batches of a document encode: if a query is waiting,
+        # hand it the model and take it back when no query is pending. A query
+        # then waits for one batch of windows, not for a whole long document.
+        if _query_waiting == 0:
+            return
+        _inference_lock.release()
+        try:
+            with _query_cv:
+                _query_cv.wait_for(lambda: _query_waiting == 0, timeout=10)
+        finally:
+            _inference_lock.acquire()
+
+    if not is_query and 'between_batches' not in kwargs:
+        try:
+            import inspect
+            if 'between_batches' in inspect.signature(embedder.encode).parameters:
+                kwargs = {**kwargs, 'between_batches': _let_queries_in}
+        except (TypeError, ValueError):
+            pass
     try:
         with _inference_lock:
             _touch_embedder(name)
@@ -160,6 +180,8 @@ def _get_legacy_embedder():
             _legacy_embedder = ONNXEmbedder(
                 model_path=_LEGACY_MODEL_PATH,
                 tokenizer_path=_LEGACY_TOKENIZER_PATH,
+                # Retained MiniLM space: its own sequence length, not nomic's.
+                window_tokens=512,
             )
         _touch_embedder('legacy')
         return _legacy_embedder
@@ -373,16 +395,41 @@ def build_vec_state(name: str, db: sqlite3.Connection, mtime: float) -> dict | N
     if serve_dim not in (64, 128, 256, 512, 768):
         serve_dim = 128
 
-    caches = {}
-    for table, id_col in [('_raw_chunks', 'id'), ('_raw_sources', 'source_id')]:
+    # One read snapshot for the whole build. A load counts the embedded rows and
+    # then streams them; on a cell that is being embedded, a commit between the
+    # two made the stream longer than the count, the load raised, and the state
+    # came back without its chunk cache.
+    own_snapshot = False
+    if not db.in_transaction:
         try:
-            cache = VectorCache()
-            cache.load_from_db(db, table, 'embedding', id_col, serve_dim=serve_dim)
-            if cache.size > 0:
-                cache.load_columns(db, table, id_col)   # timestamps by id — source-agnostic
-                caches[table] = cache
-        except Exception:
-            pass
+            db.execute("BEGIN")
+            own_snapshot = True
+        except sqlite3.Error:
+            own_snapshot = False
+    caches = {}
+    try:
+        for table, id_col in [('_raw_chunks', 'id'), ('_raw_sources', 'source_id')]:
+            try:
+                cache = VectorCache()
+                cache.load_from_db(db, table, 'embedding', id_col, serve_dim=serve_dim)
+                if cache.size > 0:
+                    cache.load_columns(db, table, id_col)   # timestamps by id — source-agnostic
+                    caches[table] = cache
+                    if table == '_raw_chunks':
+                        # Saved lengths and a small remainder only; a full pass
+                        # over the text is the serving process's background job.
+                        try:
+                            cache.load_content_lengths(db, table)
+                        except Exception as error:
+                            print(f"VectorCache: {name} text lengths: {error}", file=sys.stderr)
+            except Exception as error:
+                print(f"VectorCache: {name}.{table} was not loaded: {error}", file=sys.stderr)
+    finally:
+        if own_snapshot:
+            try:
+                db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
 
     if not caches:
         return None
@@ -892,8 +939,19 @@ def execute_preset(
     *,
     materializer=None,
     cell_name: str | None = None,
+    params: dict | None = None,
 ) -> str:
-    """Execute a SQL program from the selected cell. Returns JSON."""
+    """Execute a SQL program from the selected cell. Returns JSON.
+
+    Parameters arrive two ways and keep the type they arrive with.  ``params``
+    is a typed dict (the MCP ``params`` argument) and is bound as given.
+    ``name=value`` words in the query text are strings, read as integers only
+    where the preset says so: an integer default declares an integer, a text
+    default declares text, and with no default a word is an integer only when
+    it is written as one in canonical form (``12``, not ``012`` or ``1e3``).
+    A typed ``params`` value wins over a word of the same name.
+    """
+    from flex.mcp_core import json_default
     from flex.retrieve.presets import PresetLoader
 
     parts = query[1:].split()
@@ -902,15 +960,12 @@ def execute_preset(
     # Alias common guesses to orient
     if preset_name in ('help', 'info', 'about', 'introspect', 'orientation'):
         preset_name = 'orient'
-    params = {}
+    words = {}
     positional = []
     for p in parts[1:]:
         if '=' in p:
             k, v = p.split('=', 1)
-            try:
-                params[k] = int(v)
-            except ValueError:
-                params[k] = v
+            words[k] = v
         else:
             positional.append(p)
 
@@ -926,26 +981,48 @@ def execute_preset(
         return json.dumps({"error": f"Preset not found: {preset_name}",
                             "available": available})
 
+    preset = loader.load(preset_name)
+    defaults = preset.get('defaults', {})
+
+    def _typed(name, text):
+        declared = defaults.get(name)
+        if isinstance(declared, str):
+            return text
+        try:
+            number = int(text)
+        except ValueError:
+            return text
+        if isinstance(declared, int) or str(number) == text:
+            return number
+        return text
+
+    bound = {k: _typed(k, v) for k, v in words.items()}
+
     # Bind positional args to required params (in declaration order)
     if positional:
-        preset = loader.load(preset_name)
         param_str = preset.get('params', '')
         if param_str:
             declared = [p.strip().split()[0] for p in param_str.split(',')]
             for name, value in zip(declared, positional):
-                if name not in params:
-                    try:
-                        params[name] = int(value)
-                    except ValueError:
-                        params[name] = value
+                if name not in bound:
+                    bound[name] = _typed(name, value)
+
+    for key, value in (params or {}).items():
+        if isinstance(value, (dict, list)):
+            return json.dumps({
+                "error": f"Parameter {key!r} must be a number, string, "
+                         "boolean or null; SQLite cannot bind a "
+                         + ("list" if isinstance(value, list) else "object"),
+            })
+        bound[key] = int(value) if isinstance(value, bool) else value
 
     results = loader.execute(
         db,
         preset_name,
-        params,
+        bound,
         materializer=materializer,
     )
-    return json.dumps(results, indent=2, default=str)
+    return json.dumps(results, indent=2, default=json_default)
 
 
 def materialize(db: sqlite3.Connection, sql: str, *, context=None) -> str:

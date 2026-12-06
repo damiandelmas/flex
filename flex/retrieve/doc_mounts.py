@@ -20,7 +20,11 @@ from flex.modules.specs import (
 )
 
 DOCS_TABLE = "_flex_docs"
-MAX_DOC_CHARS = 40000
+
+# A document is mounted whole.  ``MAX_DOC_CHARS`` is a bound an operator may
+# declare for a purpose; it is unlimited (None) unless set, and when it applies
+# the row says so (``truncated``) and ``chars`` still holds the true length.
+MAX_DOC_CHARS: int | None = None
 
 
 def materialize_docs(db: sqlite3.Connection, sql: str) -> str:
@@ -42,7 +46,8 @@ def install_docs_table(db: sqlite3.Connection) -> None:
             path TEXT NOT NULL,
             mtime TEXT,
             chars INTEGER NOT NULL,
-            content TEXT NOT NULL
+            content TEXT NOT NULL,
+            truncated INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -51,14 +56,14 @@ def install_docs_table(db: sqlite3.Connection) -> None:
         db.executemany(
             f"""
             INSERT INTO {DOCS_TABLE}
-                (scope, name, path, mtime, chars, content)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (scope, name, path, mtime, chars, content, truncated)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
 
 
-def resolve_doc_rows(db: sqlite3.Connection) -> list[tuple[str, str, str, str, int, str]]:
+def resolve_doc_rows(db: sqlite3.Connection) -> list[tuple[str, str, str, str, int, str, int]]:
     """Return allowed document rows for the current cell."""
     registry_meta = _registry_metadata_for_connection(db) or {}
     cell_type = normalize_cell_type(
@@ -70,16 +75,19 @@ def resolve_doc_rows(db: sqlite3.Connection) -> list[tuple[str, str, str, str, i
     docs.extend(_packaged_instruction_paths(cell_type, _cell_is_no_embed(db)))
     docs.extend(_local_note_paths(cell_name, cell_type))
 
-    out: list[tuple[str, str, str, str, int, str]] = []
-    seen: set[Path] = set()
+    # One row per (scope, name, path): a file reached under a second scope or
+    # name is a second row, each under the name it arrived with.  Collapsing
+    # them, if a reader wants that, is a query.
+    out: list[tuple[str, str, str, str, int, str, int]] = []
+    seen: set[tuple[str, str, str]] = set()
     for scope, name, path, root in docs:
         loaded = _load_allowed_doc(scope, name, path, root)
         if loaded is None:
             continue
-        resolved = Path(loaded[2])
-        if resolved in seen:
+        key = (loaded[0], loaded[1], loaded[2])
+        if key in seen:
             continue
-        seen.add(resolved)
+        seen.add(key)
         out.append(loaded)
     return out
 
@@ -147,7 +155,7 @@ def _load_allowed_doc(
     name: str,
     path: Path,
     root: Path,
-) -> tuple[str, str, str, str, int, str] | None:
+) -> tuple[str, str, str, str, int, str, int] | None:
     if not path.exists() or not path.is_file():
         return None
     try:
@@ -161,10 +169,13 @@ def _load_allowed_doc(
         content = resolved.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    if len(content) > MAX_DOC_CHARS:
+    full_chars = len(content)
+    truncated = 0
+    if MAX_DOC_CHARS is not None and full_chars > MAX_DOC_CHARS:
         content = content[:MAX_DOC_CHARS]
+        truncated = 1
     mtime = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
-    return (scope, name, str(resolved), mtime, len(content), content)
+    return (scope, name, str(resolved), mtime, full_chars, content, truncated)
 
 
 def _registry_metadata_for_connection(db: sqlite3.Connection) -> dict[str, str] | None:

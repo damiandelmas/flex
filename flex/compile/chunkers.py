@@ -14,9 +14,21 @@ import ast
 
 from flex.compile.markdown import split_sections
 
-# Skip files that are too small (noise) or too large (memory)
-MIN_BODY_SIZE = 50
-MAX_BODY_SIZE = 100_000
+# File bodies are indexed whole: no size floor and no ceiling. A ceiling is a
+# declared value on the job, unlimited unless set: FLEX_FILE_BODY_MAX_CHARS.
+# (The names stay for callers; MIN is 0 because a short body is still evidence.)
+import os
+
+MIN_BODY_SIZE = 0
+
+
+def max_body_size() -> int | None:
+    """The declared ceiling on indexed file body length, or None (unlimited)."""
+    from flex import limits
+    return limits.declared("FLEX_FILE_BODY_MAX_CHARS")
+
+
+MAX_BODY_SIZE = None
 
 
 def chunk_file_body(content: str, file_path: str) -> list[dict]:
@@ -188,14 +200,34 @@ def _flat_nodes(abs_path: str, text: str) -> list[dict]:
     return nodes
 
 
+def _trim_blank_lines(text: str) -> str:
+    """Drop leading and trailing blank lines, keeping the first line's indentation."""
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines).rstrip()
+
+
+def _join_own(head: str, later: list[str]) -> str:
+    """A container's own text: the stretch before its first child, then each later
+    stretch of its own text in source order, one blank line between stretches.
+    With no later stretch the result is the head unchanged."""
+    return "\n\n".join(part for part in [head, *later] if part)
+
+
 def _build_code_tree(abs_path: str, text: str) -> list[dict]:
     """Python AST tree: module ⊃ class ⊃ method/function, span-based.
 
-    A node's content is its OWN region (signature + body up to its first nested def);
-    nested defs are recursed as children — so a class node does not duplicate its
-    methods' text (the code analogue of a heading-section excluding its sub-sections).
-    A '(module)' leaf captures the module-level preamble (docstring/imports) before the
-    first def. Falls back to flat chunking on a SyntaxError or a def-less file."""
+    A node's content is its OWN text: every line of its span that is not inside
+    one of its children, in source order. The children's lines are left out and
+    each stretch between or after them is kept, so a class node does not duplicate
+    its methods' text and no line of the span is dropped. Decorators belong to the
+    def they decorate; a comment above a def belongs to the container.
+    The '(module)' node holds every module-level line: the text before the first
+    def, between defs and after the last. Falls back to flat chunking on a
+    SyntaxError or a def-less file."""
     import ast as _ast
     from flex.sdk import _make_chunk_id
 
@@ -268,14 +300,36 @@ def _build_code_tree(abs_path: str, text: str) -> list[dict]:
                 return "\n".join(lines[start:first_line]).strip()
         return _inline_header(lines[start])
 
+    def _later_own(kids, last_line):
+        """The container's own lines after its first child: the stretches between
+        children and after the last one, up to last_line (1-based, inclusive).
+        Returns (first_line, last_line, text) per non-blank stretch."""
+        out = []
+        cursor = kids[0].end_lineno or kids[0].lineno
+        for kid in kids[1:] + [None]:
+            stop = (_def_start(kid) - 1) if kid is not None else last_line
+            first, last = cursor, stop
+            while first < last and not lines[first].strip():
+                first += 1
+            while last > first and not lines[last - 1].strip():
+                last -= 1
+            if last > first:
+                out.append((first + 1, last, "\n".join(lines[first:last]).rstrip()))
+            if kid is not None:
+                cursor = max(cursor, kid.end_lineno or kid.lineno)
+        return out
+
     def _emit(node, depth, parent_id, parent_kind=None):
         kids = [c for c in _ast.iter_child_nodes(node) if isinstance(c, DEF)]
         start_line = _def_start(node)
         start = start_line - 1
         end_line = node.end_lineno or node.lineno
-        end = (_def_start(kids[0]) - 1) if kids else end_line
-        own = "\n".join(lines[start:end]).rstrip() or \
-            "\n".join(lines[start:end_line])
+        if kids:
+            head = "\n".join(lines[start:_def_start(kids[0]) - 1]).rstrip()
+            own = _join_own(head, [t for _, _, t in _later_own(kids, end_line)])
+        else:
+            own = "\n".join(lines[start:end_line]).rstrip()
+        own = own or "\n".join(lines[start:end_line])
         cid = _make_chunk_id(abs_path, len(nodes), own)
         kind = "class" if isinstance(node, _ast.ClassDef) else \
             ("method" if parent_kind == "class" else "function")
@@ -289,11 +343,17 @@ def _build_code_tree(abs_path: str, text: str) -> list[dict]:
 
     preamble_end = _def_start(top_defs[0]) - 1
     preamble = "\n".join(lines[:preamble_end]).strip()
-    if preamble:
-        nodes.append({"id": _make_chunk_id(abs_path, len(nodes), preamble),
-                      "content": preamble, "section_title": "(module)",
+    later = _later_own(top_defs, len(lines))
+    module_text = _join_own(preamble, [t for _, _, t in later])
+    if module_text:
+        # The line range stays the text before the first def when there is any.
+        # A file that starts with a def and has module-level code later gets a
+        # module node spanning that later code.
+        nodes.append({"id": _make_chunk_id(abs_path, len(nodes), module_text),
+                      "content": module_text, "section_title": "(module)",
                       "section_type": "module", "signature": "(module)",
-                      "start_line": 1, "end_line": preamble_end,
+                      "start_line": 1 if preamble else later[0][0],
+                      "end_line": preamble_end if preamble else later[-1][1],
                       "position": len(nodes), "depth": 1, "container_id": abs_path})
     for node in top_defs:
         _emit(node, 1, abs_path)
@@ -322,12 +382,66 @@ def _ts_language(ext):
 def _build_code_tree_ts(abs_path: str, text: str, ext: str) -> list[dict]:
     """tree-sitter tree for JS/TS: module ⊃ class ⊃ method/fn ⊃ nested fn, span-based.
 
-    Mirrors the Python `_build_code_tree`. A node's content is its own region (up to
-    its first nested def); nested defs recurse as children. Calls are collected per
-    def's own scope: bare `foo()` and `this.m()`/`super.m()`. Other member calls
-    (`obj.m()`) are not collected. Falls back to flat on a parse failure or a
-    def-less file."""
+    Mirrors the Python `_build_code_tree`. A node's content is its own text: its
+    span with each nested def's span cut out, the remaining stretches kept in
+    source order. A stretch that holds only whitespace and closing or separating
+    punctuation (`}`, `)`, `;`, `,`) is not kept. Decorators and `export` belong
+    to the def they precede; a comment above a def belongs to the container.
+    The '(module)' node holds the top-level text before, between and after defs.
+    Calls are collected per def's own scope: bare `foo()` and
+    `this.m()`/`super.m()`. Other member calls (`obj.m()`) are not collected.
+    Falls back to flat on a parse failure or a def-less file. The flat chunks of a
+    def-less file are whole top-level declarations; the lines they leave out
+    (imports, statements, short declarations) go to one more node, titled
+    '(module)', placed last so the chunks keep their ids."""
+    import re as _re
+    from collections import Counter as _Counter
     from flex.sdk import _make_chunk_id
+
+    def _whole():
+        return [{"id": _make_chunk_id(abs_path, 0, text), "content": text,
+                 "section_title": "", "position": 0, "depth": 1,
+                 "container_id": abs_path}]
+
+    def _flat_complete():
+        flat = _flat_nodes(abs_path, text)
+        if len(flat) == 1 and flat[0]["content"] == text:
+            return flat
+        # Each flat chunk is a run of whole source lines, in source order.
+        source_lines = text.splitlines()
+        taken = [False] * len(source_lines)
+        cursor = 0
+        for node in flat:
+            chunk_lines = node["content"].splitlines()
+            width = len(chunk_lines)
+            at = next((i for i in range(cursor, len(source_lines) - width + 1)
+                       if source_lines[i:i + width] == chunk_lines), None)
+            if at is None or not width:
+                return _whole()
+            taken[at:at + width] = [True] * width
+            cursor = at + width
+        stretches, current = [], []
+        for line, used in zip(source_lines, taken):
+            if used:
+                if current:
+                    stretches.append(current)
+                current = []
+            else:
+                current.append(line)
+        if current:
+            stretches.append(current)
+        rest = _join_own("", [_trim_blank_lines("\n".join(s)) for s in stretches])
+        if _re.search(r"[^\s;,(){}\[\]]", rest):
+            flat.append({"id": _make_chunk_id(abs_path, len(flat), rest), "content": rest,
+                         "section_title": "(module)", "position": len(flat), "depth": 1,
+                         "container_id": abs_path})
+        word = _re.compile(r"\w+")
+        have = _Counter()
+        for node in flat:
+            have.update(word.findall(node["content"]))
+        if have != _Counter(word.findall(text)):
+            return _whole()
+        return flat
     lang = _ts_language(ext)
     if lang is None:
         return _flat_nodes(abs_path, text)
@@ -428,12 +542,47 @@ def _build_code_tree_ts(abs_path: str, text: str, ext: str) -> list[dict]:
                 return value_body.start_byte
         return _def_start(kids[0]) if kids else n.end_byte
 
+    # Anything but whitespace and closing/separating punctuation.
+    _own_text = _re.compile(rb"[^\s;,(){}\[\]]")
+
+    def _later_own(kids, stop_byte):
+        """The container's own text after its first child: the stretches between
+        children and after the last one, up to stop_byte. A stretch with nothing
+        but whitespace and closing/separating punctuation is skipped, and so is
+        such a remainder of the line a child ended on.
+        Returns (first_byte, last_byte, text) per kept stretch."""
+        out = []
+        cursor = kids[0].end_byte
+        for kid in kids[1:] + [None]:
+            stop = _def_start(kid) if kid is not None else stop_byte
+            raw = src[cursor:stop] if stop > cursor else b""
+            if _own_text.search(raw):
+                offset = 0
+                newline = raw.find(b"\n")
+                mid_line = True
+                if newline != -1 and not _own_text.search(raw[:newline]):
+                    offset = newline + 1
+                    mid_line = False
+                body = raw[offset:]
+                stretch = _trim_blank_lines(body.decode("utf-8", "ignore"))
+                if mid_line:
+                    stretch = stretch.lstrip()
+                first = cursor + offset + _own_text.search(body).start()
+                last = cursor + offset + len(body.rstrip())
+                out.append((first, last, stretch))
+            if kid is not None:
+                cursor = max(cursor, kid.end_byte)
+        return out
+
     def _emit(n, depth, parent_id):
         kids = _child_defs(n)
         start = _def_start(n)
-        own_end = _def_start(kids[0]) if kids else n.end_byte
-        own = src[start:own_end].decode("utf-8", "ignore").rstrip() or \
-            src[start:n.end_byte].decode("utf-8", "ignore")
+        if kids:
+            head = src[start:_def_start(kids[0])].decode("utf-8", "ignore").rstrip()
+            own = _join_own(head, [t for _, _, t in _later_own(kids, n.end_byte)])
+        else:
+            own = src[start:n.end_byte].decode("utf-8", "ignore").rstrip()
+        own = own or src[start:n.end_byte].decode("utf-8", "ignore")
         header = src[start:_header_end(n, kids)].decode("utf-8", "ignore").strip()
         if not header:
             header = own.splitlines()[0].strip() if own.splitlines() else ""
@@ -456,15 +605,22 @@ def _build_code_tree_ts(abs_path: str, text: str, ext: str) -> list[dict]:
 
     top = _child_defs(root)
     if not top:
-        return _flat_nodes(abs_path, text)
+        return _flat_complete()
     preamble_start = _def_start(top[0])
     preamble = src[:preamble_start].decode("utf-8", "ignore").strip()
-    if preamble:
-        nodes.append({"id": _make_chunk_id(abs_path, len(nodes), preamble),
-                      "content": preamble, "section_title": "(module)",
+    later = _later_own(top, len(src))
+    module_text = _join_own(preamble, [t for _, _, t in later])
+    if module_text:
+        # Same line-range rule as the Python builder's module node.
+        if preamble:
+            start_line, end_line = 1, max(1, src[:preamble_start].count(b"\n"))
+        else:
+            start_line = src[:later[0][0]].count(b"\n") + 1
+            end_line = src[:later[-1][1]].count(b"\n") + 1
+        nodes.append({"id": _make_chunk_id(abs_path, len(nodes), module_text),
+                      "content": module_text, "section_title": "(module)",
                       "section_type": "module", "signature": "(module)",
-                      "start_line": 1,
-                      "end_line": max(1, src[:preamble_start].count(b"\n")),
+                      "start_line": start_line, "end_line": end_line,
                       "position": len(nodes), "depth": 1, "container_id": abs_path})
     for n in top:
         _emit(n, 1, abs_path)

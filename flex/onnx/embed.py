@@ -102,8 +102,31 @@ def _resolve_tokenizer_path() -> Path:
 ATTN_BUDGET_BYTES = 512 * 1024 * 1024
 ATTN_HEADS = 12
 MAX_BATCH = 256
-MAX_LENGTH = 512
-MAX_CHARS = MAX_LENGTH * 8  # pre-truncate before tokenizer sees the text
+# Window size. The model's own declared input limit is 8,192 tokens
+# (nomic-embed-text-v1.5: sentence_bert_config.json max_seq_length 8192,
+# tokenizer_config.json model_max_length 8192, config.json n_positions 8192;
+# max_trained_positions is 2048). The old MAX_LENGTH of 512 was this module's
+# own mechanism, not the model's contract. A text longer than one window is
+# tiled into several windows; none of it is dropped. The window is a declared,
+# adjustable value: FLEX_EMBED_WINDOW_TOKENS, default the model's trained
+# length, never above the declared limit. (One 8,192-token window measured
+# ~9.7 GB resident and 35 s on CPU; a 2,048-token window ~1.5 GB and 5 s.)
+MODEL_MAX_TOKENS = 8192
+DEFAULT_WINDOW_TOKENS = 2048
+
+
+def window_tokens_setting() -> int:
+    """The declared window size in tokens, within the model's declared limit."""
+    raw = os.environ.get("FLEX_EMBED_WINDOW_TOKENS")
+    if raw is None or not raw.strip():
+        return DEFAULT_WINDOW_TOKENS
+    value = int(raw)
+    if not 8 <= value <= MODEL_MAX_TOKENS:
+        raise ValueError(
+            f"FLEX_EMBED_WINDOW_TOKENS={value} is outside 8..{MODEL_MAX_TOKENS}, "
+            "the embedding model's declared input limit"
+        )
+    return value
 
 
 def _safe_batch_size(seq_len: int) -> int:
@@ -142,8 +165,10 @@ def _get_tokenizer():
 class ONNXEmbedder:
     """ONNX-based sentence embedder compatible with sentence-transformers API."""
 
-    def __init__(self, model_path: Path = None, tokenizer_path: Path = None):
+    def __init__(self, model_path: Path = None, tokenizer_path: Path = None,
+                 window_tokens: Optional[int] = None):
         self.model_path = model_path or _resolve_model_path()
+        self.window_tokens = int(window_tokens) if window_tokens else window_tokens_setting()
         # An explicit tokenizer_path is used for non-default (registered) models
         # whose WordPiece/BPE vocab differs from the installed default. None uses
         # the tokenizer fetched alongside the pinned model by `flex init`.
@@ -199,12 +224,18 @@ class ONNXEmbedder:
                 self._tokenizer = _get_tokenizer()
         return self._tokenizer
 
-    def _encode_batch(self, batch: list, normalize: bool) -> np.ndarray:
-        """Tokenize and run inference on a single pre-sorted batch."""
-        tok = self.tokenizer
-        encoded = tok.encode_batch(batch)
-        input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
-        attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
+    def _run_windows(self, windows: list, normalize: bool) -> np.ndarray:
+        """Run inference on one pre-sorted batch of token-id windows.
+
+        Each window is a complete id sequence ([CLS] ... [SEP]); padding is
+        done here so no tokenizer state (truncation, padding) is shared.
+        """
+        longest = max(len(w) for w in windows)
+        input_ids = np.zeros((len(windows), longest), dtype=np.int64)
+        attention_mask = np.zeros((len(windows), longest), dtype=np.int64)
+        for row, ids in enumerate(windows):
+            input_ids[row, :len(ids)] = ids
+            attention_mask[row, :len(ids)] = 1
 
         feed = {"input_ids": input_ids, "attention_mask": attention_mask}
         # token_type_ids is optional — only send if the model expects it
@@ -225,6 +256,34 @@ class ONNXEmbedder:
 
         return embeddings
 
+    def split_windows(self, text: str, prefix: str = '',
+                     window_tokens: Optional[int] = None) -> list:
+        """Split one text into token-id windows covering every token of it.
+
+        Nothing is cut: the text is tokenized whole and tiled into consecutive,
+        non-overlapping windows of at most ``self.window_tokens`` ids each,
+        including [CLS], [SEP] and the task prefix, which every window repeats
+        so each is a valid input on its own. A text that fits is one window.
+        ``window_tokens`` is the cell's declared window (``_meta``
+        ``vec:window_tokens``); unset, the embedder's own.
+        """
+        tok = self.tokenizer
+        tok.no_truncation()
+        tok.no_padding()
+        body = tok.encode(text)
+        ids = list(body.ids)
+        cls_id, sep_id = ids[0], ids[-1]
+        inner = ids[1:-1]
+        lead = list(tok.encode(prefix, add_special_tokens=False).ids) if prefix else []
+        window = int(window_tokens) if window_tokens else self.window_tokens
+        room = window - 2 - len(lead)
+        if room < 1:
+            raise ValueError(
+                f"window_tokens={window} leaves no room after the prefix"
+            )
+        pieces = [inner[i:i + room] for i in range(0, len(inner), room)] or [[]]
+        return [[cls_id] + lead + piece + [sep_id] for piece in pieces]
+
     def encode(
         self,
         sentences: Union[str, List[str]],
@@ -233,13 +292,21 @@ class ONNXEmbedder:
         prefix: str = 'search_document: ',
         show_progress_bar: bool = False,  # noqa: ARG002 — sentence-transformers API compat
         matryoshka_dim: Optional[int] = None,
-    ) -> np.ndarray:
+        return_windows: bool = False,
+        window_tokens: Optional[int] = None,
+        between_batches=None,
+    ):
         """
         Encode sentences to embeddings with adaptive batching.
 
-        Sorts inputs by tokenized length so short texts batch together (fast)
-        and long texts get smaller batches (safe). Attention memory stays under
-        512MB regardless of input mix. Results returned in original order.
+        Every text is embedded whole. Texts longer than the window are tiled
+        into token windows, each embedded on its own; the returned vector for
+        a text is the token-weighted mean of its window vectors, renormalised
+        (identical to the single vector when the text fits one window).
+
+        Sorts windows by length so short ones batch together (fast) and long
+        ones get smaller batches (safe). Attention memory stays under 512MB
+        regardless of input mix. Results returned in original order.
 
         Args:
             sentences: Single sentence or list of sentences
@@ -251,50 +318,50 @@ class ONNXEmbedder:
             matryoshka_dim: Truncate output to this many dimensions (Matryoshka).
                     Defaults to STORE_DIM (128). Set to 768 for full embeddings.
                     Re-normalizes after truncation so cosine similarity remains valid.
+            return_windows: Also return every window's vector, as
+                    ``(pooled, windows)`` where ``windows[i]`` has shape
+                    ``(k_i, matryoshka_dim)``.
 
         Returns:
-            numpy array of shape (n_sentences, matryoshka_dim)
+            numpy array of shape (n_sentences, matryoshka_dim), or with
+            return_windows the pair described above.
         """
         if matryoshka_dim is None:
             matryoshka_dim = STORE_DIM
         if isinstance(sentences, str):
             sentences = [sentences]
-        if prefix:
-            sentences = [prefix + s for s in sentences]
-        # Pre-truncate: no point tokenizing 214K chars to keep 512 tokens
-        sentences = [s[:MAX_CHARS] for s in sentences]
 
         n = len(sentences)
         if n == 0:
-            return np.empty((0, 768), dtype=np.float32)
+            empty = np.empty((0, 768), dtype=np.float32)
+            return (empty, []) if return_windows else empty
 
-        tok = self.tokenizer
-        tok.enable_truncation(max_length=MAX_LENGTH)
-        tok.enable_padding()
+        all_windows = []   # flat list of id sequences
+        owner = []         # text index of each window
+        for index, sentence in enumerate(sentences):
+            for window in self.split_windows(sentence, prefix, window_tokens):
+                all_windows.append(window)
+                owner.append(index)
+        lengths = [len(w) for w in all_windows]
 
-        # Tokenize all to get lengths for sorting + adaptive batch sizing.
-        # Padding is already enabled so the same tokenizer is ready for the
-        # inference batches below; count the attention mask rather than padded
-        # ids so one long input cannot make every sentence appear MAX_LENGTH.
-        pre_encoded = tok.encode_batch(sentences)
-        lengths = [int(sum(e.attention_mask)) for e in pre_encoded]
-
-        # Sort by length: short texts first, long texts last
-        order = np.argsort(lengths)
-        sorted_sentences = [sentences[i] for i in order]
+        # Sort by length: short windows first, long windows last
+        total = len(all_windows)
+        order = np.argsort(lengths, kind="stable")
+        sorted_windows = [all_windows[i] for i in order]
         sorted_lengths = [lengths[i] for i in order]
 
         all_embeddings = []
         i = 0
-        while i < n:
-            # Adaptive batch size from longest text in this slice
-            max_seq = sorted_lengths[min(i + batch_size - 1, n - 1)]
+        while i < total:
+            # Adaptive batch size from longest window in this slice
+            max_seq = sorted_lengths[min(i + batch_size - 1, total - 1)]
             safe_bs = min(batch_size, _safe_batch_size(max_seq))
-            end = min(i + safe_bs, n)
-            batch = sorted_sentences[i:end]
-
-            all_embeddings.append(self._encode_batch(batch, normalize))
+            end = min(i + safe_bs, total)
+            all_embeddings.append(self._run_windows(sorted_windows[i:end], normalize))
             i = end
+            # The owner of the model may let a waiting query in between batches.
+            if between_batches is not None and i < total:
+                between_batches()
 
         stacked = np.vstack(all_embeddings)
 
@@ -310,7 +377,25 @@ class ONNXEmbedder:
                 norms = np.where(norms < 1e-9, 1.0, norms)
                 result = result / norms
 
-        return result
+        groups = [[] for _ in range(n)]
+        for row, text_index in enumerate(owner):
+            groups[text_index].append(row)
+        pooled = np.empty((n, result.shape[1]), dtype=result.dtype)
+        windows = []
+        for text_index, rows in enumerate(groups):
+            vectors = result[rows]
+            windows.append(vectors)
+            if len(rows) == 1:
+                pooled[text_index] = vectors[0]
+                continue
+            weights = np.array([lengths[r] for r in rows], dtype=np.float32)
+            mean = (vectors * weights[:, None]).sum(axis=0) / weights.sum()
+            if normalize:
+                mean = mean / max(float(np.linalg.norm(mean)), 1e-9)
+            pooled[text_index] = mean
+
+        return (pooled, windows) if return_windows else pooled
+
 
 
 # Singleton

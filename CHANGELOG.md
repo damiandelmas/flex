@@ -4,6 +4,60 @@ Public changes to **flex** ([getflex.dev](https://getflex.dev)).
 
 ---
 
+## 0.57.0 — December 5, 2026
+
+Whole results by default, whole text at ingestion, and a vector cache that
+stays fast while sessions are being written.
+
+**Nothing cut unless you say so**
+
+- Serving limits (result counts and sizes, query timeout, concurrency, the
+  vector-cache budget, request and query sizes) are declared values set in the
+  environment. Unset means no limit. A response served from a vector matrix
+  that is behind its cell says so.
+- `vec_ops` returns every candidate unless the query sets `pool:N` or the SQL
+  limits it, and returns an empty set when nothing matches. Rows of another
+  vector width, hidden chunks and undated rows are reported in a `_notices`
+  column. Rows without a readable timestamp are left undecayed instead of
+  dated 1970.
+- The general presets return every row, whole text and full ids by default;
+  their limits are declared parameters.
+
+**Whole text at ingestion**
+
+- Every chunk is embedded whole, as token windows within the model's limit;
+  retrieval scores a chunk by its best window. The old 512-token and
+  4,096-character cuts are gone. `python -m flex.compile.windows` re-embeds
+  only the chunks the old cut clipped.
+- Claude Code and Codex sources keep tool output, short bodies, records and
+  events as the source wrote them.
+- In code cells, every line of a file now lands in some row: text after a
+  nested definition, and module-level code after a file's first definition,
+  used to fall into none. Files are re-chunked as they change.
+
+**Vector cache**
+
+- A refresh reads only the rows whose vectors changed, from a change log the
+  generation triggers keep (`_vector_changes`), instead of reading the whole
+  table again. A full rebuild still happens hourly, and whenever the log cannot
+  account for every change.
+- Loading a cache no longer sorts every embedding to find the vector width,
+  builds in batches, and leaves no partial files behind if interrupted. A
+  rebuild reads one consistent snapshot and keeps serving the old cache if the
+  new one comes back incomplete.
+- Each chunk's text length is kept beside its vector, so a length filter is
+  answered from memory.
+- Query embeddings no longer wait behind a whole document embedding request.
+- Modules can declare a vector form that warms and refreshes the cache the way
+  `vec_ops()` does.
+
+**Engine**
+
+- `self()` works wherever SQL allows it, with its own scope per call.
+  Documents mount whole. New cells are listed unless registered otherwise.
+
+---
+
 ## 0.56.1 — November 16, 2026
 
 A small fix release for the MCP tool list and cell registration.

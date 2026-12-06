@@ -84,7 +84,22 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
     from flex.mcp_server import (
         get_server, discover_cells, get_warmup_state, warm_cells,
         _vec_state, _known_cells, _execute_cell_query, _QUERY_SEMAPHORE,
+        _declared_limit, DEFAULT_CELL, _execute_with_notices,
     )
+
+    # Request limits are declared values (defaults in flex/limits.py, stated in
+    # docs/engine-contract.md); the environment overrides, 0 means none.
+    #   FLEX_MAX_REQUEST_BYTES   largest request body accepted
+    #   FLEX_MAX_QUERY_BYTES     largest query text accepted
+    #   FLEX_EMBED_MAX_TEXTS     most texts one embedding request may carry
+    #   FLEX_EMBED_QUERY_BATCH / FLEX_EMBED_DOC_SLICE   texts per model call
+    #   FLEX_EXECUTOR_THREADS    worker threads running queries and encodes
+    max_request_bytes = _declared_limit("FLEX_MAX_REQUEST_BYTES", int)
+    max_query_bytes = _declared_limit("FLEX_MAX_QUERY_BYTES", int)
+    embed_max_texts = _declared_limit("FLEX_EMBED_MAX_TEXTS", int)
+    query_batch = _declared_limit("FLEX_EMBED_QUERY_BATCH", int) or 64
+    doc_slice = _declared_limit("FLEX_EMBED_DOC_SLICE", int) or 8
+    executor_threads = _declared_limit("FLEX_EXECUTOR_THREADS", int)
 
     server = get_server()
 
@@ -154,8 +169,12 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             return JSONResponse({"error": "loopback access required"}, status_code=403)
 
         body = await request.body()
-        if len(body) > 1_000_000:
-            return JSONResponse({"error": "request too large"}, status_code=413)
+        if max_request_bytes is not None and len(body) > max_request_bytes:
+            return JSONResponse({
+                "error": "request too large",
+                "limit_bytes": max_request_bytes,
+                "declared_by": "FLEX_MAX_REQUEST_BYTES",
+            }, status_code=413)
         try:
             payload = json.loads(body or b"{}")
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -163,8 +182,9 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         if not isinstance(payload, dict):
             return JSONResponse({"error": "JSON object required"}, status_code=400)
 
-        cell = payload.get("cell", "claude_code")
+        cell = payload.get("cell", DEFAULT_CELL)
         query = payload.get("query")
+        params = payload.get("params") or None
         runtime_environ = payload.get("runtime_environ") or {}
         allowed_runtime_keys = {
             "CODEX_THREAD_ID", "CLAUDE_SESSION_ID",
@@ -172,28 +192,50 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         }
         if not isinstance(cell, str) or not cell or len(cell) > 256:
             return JSONResponse({"error": "invalid cell"}, status_code=400)
-        if not isinstance(query, str) or not query or len(query) > 1_000_000:
+        if not isinstance(query, str) or not query:
             return JSONResponse({"error": "invalid query"}, status_code=400)
+        if max_query_bytes is not None and len(query.encode("utf-8")) > max_query_bytes:
+            return JSONResponse({
+                "error": "query too large",
+                "limit_bytes": max_query_bytes,
+                "declared_by": "FLEX_MAX_QUERY_BYTES",
+            }, status_code=400)
+        if params is not None and not isinstance(params, dict):
+            return JSONResponse({"error": "invalid params"}, status_code=400)
         if not isinstance(runtime_environ, dict) or any(
             key not in allowed_runtime_keys or not isinstance(value, str)
             for key, value in runtime_environ.items()
         ):
             return JSONResponse({"error": "invalid runtime environment"}, status_code=400)
 
-        if _QUERY_SEMAPHORE.locked():
+        if _QUERY_SEMAPHORE is not None and _QUERY_SEMAPHORE.locked():
             return JSONResponse(
-                {"error": "Flex query concurrency limit reached"}, status_code=429,
+                {"error": "Flex query concurrency limit reached",
+                 "declared_by": "FLEX_QUERY_CONCURRENCY"},
+                status_code=429,
             )
-        await _QUERY_SEMAPHORE.acquire()
+        if _QUERY_SEMAPHORE is not None:
+            await _QUERY_SEMAPHORE.acquire()
         try:
             loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(
+            result, notices = await loop.run_in_executor(
                 None,
-                partial(_execute_cell_query, cell, query, runtime_environ),
+                partial(_execute_with_notices, cell, query, runtime_environ, params),
             )
         finally:
-            _QUERY_SEMAPHORE.release()
-        return JSONResponse({"result": result})
+            if _QUERY_SEMAPHORE is not None:
+                _QUERY_SEMAPHORE.release()
+        body = {"result": result}
+        if notices:
+            body["notices"] = notices
+        return JSONResponse(body)
+
+    async def embed_limits(request: Request) -> JSONResponse:
+        """The embedding owner's declared request limits (null = unlimited)."""
+        return JSONResponse({
+            "max_texts": embed_max_texts,
+            "max_request_bytes": max_request_bytes,
+        })
 
     async def internal_embed(request: Request) -> JSONResponse:
         """Loopback-only owner for query and document ONNX inference."""
@@ -203,55 +245,96 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         }:
             return JSONResponse({"error": "loopback access required"}, status_code=403)
         body = await request.body()
-        if len(body) > 1_000_000:
-            return JSONResponse({"error": "request too large"}, status_code=413)
+        if max_request_bytes is not None and len(body) > max_request_bytes:
+            return JSONResponse({
+                "error": "request too large",
+                "limit_bytes": max_request_bytes,
+                "declared_by": "FLEX_MAX_REQUEST_BYTES",
+            }, status_code=413)
         try:
             payload = json.loads(body or b"{}")
             model = str(payload["model"])
             mode = str(payload["mode"])
             dim = int(payload["dim"])
             texts = payload["texts"]
+            want_windows = bool(payload.get("windows"))
+            window_tokens = payload.get("window_tokens")
+            if window_tokens is not None:
+                from flex.limits import validate_window_tokens
+                window_tokens = validate_window_tokens(window_tokens)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return JSONResponse({"error": "invalid embedding request"}, status_code=400)
         if (
             mode not in {"query", "document"}
             or dim not in {64, 128, 256, 512, 768}
             or not isinstance(texts, list)
-            or not 1 <= len(texts) <= 64
+            or not texts
             or any(not isinstance(text, str) for text in texts)
         ):
             return JSONResponse({"error": "invalid embedding request"}, status_code=400)
+        if embed_max_texts is not None and len(texts) > embed_max_texts:
+            return JSONResponse({
+                "error": "too many texts in one embedding request",
+                "limit_texts": embed_max_texts,
+                "declared_by": "FLEX_EMBED_MAX_TEXTS",
+            }, status_code=400)
 
         def _encode():
             import numpy as np
             from flex.engine import _query_embedder_for
 
             query_fn, document_fn = _query_embedder_for(model, dim)
+            # The window is the cell's declaration, carried by the request.
+            window_kw = {"window_tokens": window_tokens} if window_tokens else {}
             if mode == "query":
-                return query_fn(texts, batch_size=64)
+                return query_fn(texts, batch_size=query_batch), None
             # Each slice is its own call, so the inference lock is released
             # between slices and queries are not stuck behind a whole drain.
             # Shortest-first keeps padding tight; rows are restored to request order.
             order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-            parts = [
-                document_fn([texts[i] for i in order[start:start + 8]], batch_size=8)
-                for start in range(0, len(order), 8)
-            ]
+            parts = []
+            window_parts = []
+            for start in range(0, len(order), doc_slice):
+                batch = [texts[i] for i in order[start:start + doc_slice]]
+                if want_windows:
+                    pooled, wins = document_fn(
+                        batch, batch_size=doc_slice, return_windows=True,
+                        **window_kw)
+                    parts.append(pooled)
+                    window_parts.extend(wins)
+                else:
+                    parts.append(document_fn(
+                        batch, batch_size=doc_slice, **window_kw))
             vectors = np.concatenate(parts)
             result = np.empty_like(vectors)
             result[order] = vectors
-            return result
+            windows = None
+            if want_windows:
+                windows = [None] * len(texts)
+                for position, original in enumerate(order):
+                    windows[original] = window_parts[position]
+            return result, windows
 
         try:
-            vectors = await asyncio.get_running_loop().run_in_executor(None, _encode)
+            vectors, windows = await asyncio.get_running_loop().run_in_executor(None, _encode)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
         vectors = vectors.astype("float32", copy=False)
-        return JSONResponse({
+        response = {
             "dtype": "float32",
             "shape": list(vectors.shape),
             "data": base64.b64encode(vectors.tobytes()).decode("ascii"),
-        })
+        }
+        if windows is not None:
+            import numpy as np
+            counts = [int(w.shape[0]) for w in windows]
+            multi = [w.astype("float32", copy=False) for w in windows if w.shape[0] > 1]
+            flat = (np.concatenate(multi) if multi
+                    else np.empty((0, vectors.shape[1]), dtype="float32"))
+            response["window_counts"] = counts
+            response["window_shape"] = list(flat.shape)
+            response["window_data"] = base64.b64encode(flat.tobytes()).decode("ascii")
+        return JSONResponse(response)
 
     from contextlib import asynccontextmanager
 
@@ -260,6 +343,11 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         task = None
         model_reaper = None
         warm_thread = None
+        if executor_threads:
+            from concurrent.futures import ThreadPoolExecutor
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(max_workers=executor_threads,
+                                   thread_name_prefix="flex-query"))
         if active_names and not no_embed:
             warm_thread = _start_daemon_thread(
                 warm_cells, active_names, name="flex-vector-warmup"
@@ -292,6 +380,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             Route("/health", health),
             Route("/query", local_query, methods=["POST"]),
             Route("/internal/embed", internal_embed, methods=["POST"]),
+            Route("/internal/embed/limits", embed_limits),
             Mount("/mcp", app=handle_mcp),
         ],
     )
@@ -310,11 +399,13 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
-    http_concurrency = int(os.environ.get("FLEX_HTTP_CONCURRENCY", "200"))
+    # Connections in flight before uvicorn refuses more (503): declared,
+    # FLEX_HTTP_CONCURRENCY; idle keep-alive FLEX_HTTP_KEEPALIVE_S.
+    http_concurrency = _declared_limit("FLEX_HTTP_CONCURRENCY", int) or 0
     uvicorn_kwargs = {
         "host": "127.0.0.1",
         "port": port,
-        "timeout_keep_alive": 120,
+        "timeout_keep_alive": int(_declared_limit("FLEX_HTTP_KEEPALIVE_S", int) or 120),
         "timeout_graceful_shutdown": 1,
     }
     if http_concurrency > 0:

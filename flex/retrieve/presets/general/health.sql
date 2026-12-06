@@ -1,5 +1,6 @@
 -- @name: health
--- @description: Pipeline health check. Chunk/source counts, embedding coverage, graph freshness, recent ops.
+-- @description: Pipeline health check. Chunk/source counts, embedding coverage, graph freshness, and the most recent operations (the 10 newest unless recent_ops=N; recent_ops=-1 for all).
+-- @params: recent_ops (default: 10)
 -- @multi: true
 
 -- @query: counts
@@ -34,4 +35,4 @@ SELECT operation, target,
     rows_affected
 FROM _ops
 ORDER BY timestamp DESC
-LIMIT 10;
+LIMIT :recent_ops;

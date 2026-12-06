@@ -1,10 +1,15 @@
-"""Bounded, lossless delivery windows for large JSON query results.
+"""Lossless delivery windows for large JSON query results, when declared.
 
-The query executor has already produced an immutable JSON result by the time
-this module is called.  A :class:`ResultWindowStore` keeps that snapshot for a
-short period and exposes it as deterministic structural fragments.  The first
+Windowing is a declared delivery choice, never a default: the server returns a
+result whole unless the operator sets a gate (``FLEX_GATE_TOKEN_LIMIT``).  When
+a gate is set, the query executor has already produced an immutable JSON result
+by the time this module is called.  A :class:`ResultWindowStore` keeps that
+snapshot and exposes it as deterministic structural fragments.  The first
 window and every continuation contain disjoint value data; callers never need
 to rerun a query merely to receive the remainder of its result.
+
+Every bound on the store (lifetime, entry count, result size) is a declared
+value and is unlimited unless set.
 """
 
 from __future__ import annotations
@@ -79,14 +84,18 @@ class _Snapshot:
 
 
 class ResultWindowStore:
-    """Caller-scoped TTL/LRU cache of already-executed JSON results."""
+    """Caller-scoped cache of already-executed JSON results.
+
+    ``ttl_seconds``, ``max_entries`` and ``max_result_chars`` are declared
+    bounds; ``None`` (the default) means unlimited.
+    """
 
     def __init__(
         self,
         *,
-        ttl_seconds: float = 300.0,
-        max_entries: int = 32,
-        max_result_chars: int = 350_000,
+        ttl_seconds: float | None = None,
+        max_entries: int | None = None,
+        max_result_chars: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.ttl_seconds = ttl_seconds
@@ -101,6 +110,8 @@ class ResultWindowStore:
         return owner, cell, query.strip()
 
     def _expire(self, now: float) -> None:
+        if self.ttl_seconds is None:
+            return
         expired = [
             key for key, item in self._items.items()
             if now - item.touched_at > self.ttl_seconds
@@ -129,7 +140,10 @@ class ResultWindowStore:
         with self._lock:
             self._expire(now)
             self._items.pop(key, None)
-            if len(result_json) > self.max_result_chars:
+            if (
+                self.max_result_chars is not None
+                and len(result_json) > self.max_result_chars
+            ):
                 return {
                     "status": "result_too_large",
                     "row_count": row_count,
@@ -163,7 +177,10 @@ class ResultWindowStore:
             )
             self._items[key] = snapshot
             self._items.move_to_end(key)
-            while len(self._items) > self.max_entries:
+            while (
+                self.max_entries is not None
+                and len(self._items) > self.max_entries
+            ):
                 self._items.popitem(last=False)
             return self._page(snapshot, page_chars=page_chars)
 

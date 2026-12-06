@@ -19,10 +19,6 @@ from flex import registry
 
 
 _ALIAS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_QUERY_START_RE = re.compile(
-    r"(?:ATTACH|SELECT|WITH|PRAGMA|EXPLAIN)\b|@",
-    re.IGNORECASE,
-)
 _RESERVED_ALIASES = frozenset({"main", "temp"})
 RETRIEVAL_WORLD_MEMBERS = "_flex_retrieval_world_members"
 RETRIEVAL_WORLD_OBJECTS = "_flex_retrieval_world_objects"
@@ -196,13 +192,20 @@ def _parse_attach(sql: str, offset: int) -> tuple[tuple[str, str] | None, int]:
     alias = alias_match.group(0)
     offset += len(alias)
 
+    # The alias must end where an identifier ends (``bad-alias`` is not alias
+    # ``bad``).  What follows it is the executor's to read: a query form the
+    # executor accepts (VALUES, a preset, a bare keyword()) is not refused
+    # here, and read-only authority is the attach and the authorizer's.
+    if offset < len(sql) and not (
+        sql[offset].isspace() or sql[offset] == ";"
+        or sql.startswith(("--", "/*"), offset)
+    ):
+        raise _MalformedAttach("expected ';' or a query after SQL alias")
     after_alias = _skip_trivia(sql, offset)
     if after_alias < len(sql) and sql[after_alias] == ";":
         offset = after_alias + 1
     else:
         offset = after_alias
-        if offset < len(sql) and _QUERY_START_RE.match(sql, offset) is None:
-            raise _MalformedAttach("expected ';' or a query after SQL alias")
     return (cell_name, alias), offset
 
 

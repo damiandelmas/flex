@@ -150,14 +150,42 @@ _MIGRATIONS = [
     # outside FLEX_HOME. The permission is stored on the exact registry row;
     # ordinary external paths remain rejected.
     "ALTER TABLE cells ADD COLUMN allow_external INTEGER DEFAULT 0",
+    # Seconds a running refresh may run before it is reported stale.  Declared
+    # per cell (defaults in flex/limits.py: 3600, 14400 for pi, codex and
+    # claude_code); a NULL is declared at open, below.
+    "ALTER TABLE cells ADD COLUMN refresh_stale_after_s INTEGER",
 ]
+
+
+def _lock_wait_s(name: str, default: float) -> float:
+    """SQLite lock wait, in seconds: infrastructure, declared in one place.
+
+    The registry and cell probes wait this long for a lock before raising.
+    ``FLEX_REGISTRY_LOCK_TIMEOUT_S`` sets the registry wait and
+    ``FLEX_CELL_PROBE_TIMEOUT_S`` the wait on a cell database being probed.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number of seconds, got {raw!r}") from None
+
+
+def _registry_lock_s() -> float:
+    return _lock_wait_s("FLEX_REGISTRY_LOCK_TIMEOUT_S", 5.0)
+
+
+def _cell_probe_lock_s() -> float:
+    return _lock_wait_s("FLEX_CELL_PROBE_TIMEOUT_S", 2.0)
 
 
 def _open_registry() -> sqlite3.Connection:
     """Open registry.db, creating ~/.flex/ if needed."""
     FLEX_HOME.mkdir(parents=True, exist_ok=True)
     os.chmod(FLEX_HOME, 0o700)
-    db = sqlite3.connect(str(REGISTRY_DB), timeout=5)
+    db = sqlite3.connect(str(REGISTRY_DB), timeout=_registry_lock_s())
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA wal_autocheckpoint=100")
@@ -178,6 +206,21 @@ def _open_registry() -> sqlite3.Connection:
                 pass
             else:
                 print(f"[registry] migration warning: {e}", file=sys.stderr)
+
+    # Declare the stale-refresh budget on every cell that has none.  A value a
+    # cell already carries is never changed.
+    try:
+        from flex import limits as _limits
+        for (_name,) in db.execute(
+            "SELECT name FROM cells WHERE refresh_stale_after_s IS NULL"
+        ).fetchall():
+            db.execute(
+                "UPDATE cells SET refresh_stale_after_s = ? WHERE name = ?",
+                (_limits.refresh_stale_after_s(_name), _name),
+            )
+        db.commit()
+    except sqlite3.OperationalError as e:
+        print(f"[registry] stale-refresh declaration skipped: {e}", file=sys.stderr)
 
     # Ensure restrictive permissions on registry and WAL files
     for suffix in ('', '-wal', '-shm'):
@@ -200,7 +243,9 @@ def _open_registry_readonly() -> sqlite3.Connection:
     immutable URI instead of reporting an empty registry.
     """
     try:
-        db = sqlite3.connect(f"file:{REGISTRY_DB}?mode=ro", uri=True, timeout=5)
+        db = sqlite3.connect(
+            f"file:{REGISTRY_DB}?mode=ro", uri=True, timeout=_registry_lock_s()
+        )
         db.execute("PRAGMA schema_version").fetchone()
     except sqlite3.OperationalError:
         try:
@@ -210,7 +255,7 @@ def _open_registry_readonly() -> sqlite3.Connection:
         db = sqlite3.connect(
             f"file:{REGISTRY_DB}?mode=ro&immutable=1",
             uri=True,
-            timeout=5,
+            timeout=_registry_lock_s(),
         )
         db.execute("PRAGMA schema_version").fetchone()
     db.row_factory = sqlite3.Row
@@ -266,7 +311,7 @@ def _auto_detect(path_str: str) -> tuple[str | None, str | None]:
     cell_type = None
     description = None
     try:
-        with sqlite3.connect(path_str, timeout=5) as cell_db:
+        with sqlite3.connect(path_str, timeout=_registry_lock_s()) as cell_db:
             tables = {r[0] for r in cell_db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()}
@@ -277,13 +322,40 @@ def _auto_detect(path_str: str) -> tuple[str | None, str | None]:
                 description = _meta_value(cell_db, "description")
                 cell_type = _meta_value(cell_db, "cell_type")
 
-            # Legacy/shared-substrate fallback — explicit map first.
+            # Legacy/shared-substrate fallback — explicit map first.  This is
+            # migration data for cells that predate _meta.cell_type; a cell
+            # states its own type, and a guess is said out loud.
             for table_name, detected_type in _TYPE_TABLE_MAP.items():
                 if cell_type is None and table_name in tables:
                     cell_type = detected_type
+                    print(
+                        f"[registry] {path_str}: cell_type {detected_type!r} "
+                        f"inferred from table {table_name}; the cell should "
+                        f"state it in _meta.cell_type",
+                        file=sys.stderr,
+                    )
                     break
             if cell_type is None:
                 cell_type = _generic_type_from_tables(tables)
+                if cell_type is None:
+                    unknown = sorted(
+                        t for t in tables
+                        if _TYPE_TABLE_RE.match(t) and t not in _TYPE_TABLE_MAP
+                    )
+                    if unknown:
+                        print(
+                            f"[registry] {path_str}: cell_type is ambiguous "
+                            f"({', '.join(unknown)}); the cell must state "
+                            f"_meta.cell_type",
+                            file=sys.stderr,
+                        )
+                else:
+                    print(
+                        f"[registry] {path_str}: cell_type {cell_type!r} "
+                        f"inferred from its only _types_ table; the cell "
+                        f"should state it in _meta.cell_type",
+                        file=sys.stderr,
+                    )
     except Exception:
         pass
     return cell_type, description
@@ -311,14 +383,18 @@ def register_cell(
     detector_config: str | None = None,
     allow_external: bool | int | None = None,
     cell_id: str | None = None,
-    publish: bool = False,
+    publish: bool = True,
+    refresh_stale_after_s: int | None = None,
 ) -> str:
     """Register or update a cell in the registry.
 
-    Registration does not publish. A new cell is unlisted (hidden from the
-    flex tool and other discovery surfaces) unless ``publish=True`` or an
-    explicit ``unlisted`` is given. ``publish`` affects only a new row, so
-    re-registering an existing cell never re-publishes one that was hidden.
+    Visibility is a declared value on the cell.  A new cell is listed (shown
+    by the flex tool and other discovery surfaces) unless the registering
+    party states otherwise with ``unlisted=True`` or ``publish=False``; an
+    explicit ``unlisted`` wins over ``publish``.  Only a new row is affected,
+    so re-registering an existing cell never changes a visibility it already
+    declared.  A cell that is not self-describing is still held unlisted, with
+    the reason on stderr (see ``_publish_refusal``).
 
     Auto-detects cell_type and description from cell's schema if not provided.
     Lifecycle params control how the daemon keeps the cell fresh:
@@ -428,6 +504,18 @@ def register_cell(
           watch_str, watch_pattern, detector, detector_config,
           None if allow_external is None else int(bool(allow_external)),
           now, now))
+    if refresh_stale_after_s is not None:
+        db.execute(
+            "UPDATE cells SET refresh_stale_after_s = ? WHERE name = ?",
+            (int(refresh_stale_after_s) or None, name),
+        )
+    else:
+        from flex.limits import refresh_stale_after_s as _declared_stale
+        db.execute(
+            "UPDATE cells SET refresh_stale_after_s = ? "
+            "WHERE name = ? AND refresh_stale_after_s IS NULL",
+            (_declared_stale(name), name),
+        )
     db.commit()
     db.close()
     return cell_id
@@ -453,7 +541,7 @@ def _publish_refusal(p: Path) -> str | None:
     if not p.exists():
         return "file not found"
     try:
-        db = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)
+        db = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=_cell_probe_lock_s())
         try:
             row = db.execute(
                 "SELECT 1 FROM sqlite_master "
@@ -521,6 +609,9 @@ def get_cell_metadata(name: str) -> dict | None:
         db = _open_registry_readonly()
         columns = {row[1] for row in db.execute("PRAGMA table_info(cells)")}
         prewarm_expr = "COALESCE(prewarm, 0)" if "prewarm" in columns else "0"
+        stale_expr = (
+            "refresh_stale_after_s" if "refresh_stale_after_s" in columns else "NULL"
+        )
         row = db.execute(
             "SELECT id, name, path, corpus_path, cell_type, description, "
             "source_url, checksum, origin, "
@@ -534,7 +625,8 @@ def get_cell_metadata(name: str) -> dict | None:
             "created_at, updated_at, COALESCE(unlisted, 0) as unlisted, "
             "COALESCE(allow_external,0) AS allow_external, "
             "COALESCE(active, 1) as active, "
-            f"{prewarm_expr} as prewarm "
+            f"{prewarm_expr} as prewarm, "
+            f"{stale_expr} as refresh_stale_after_s "
             "FROM cells WHERE name = ?",
             (name,),
         ).fetchone()
@@ -575,6 +667,9 @@ def list_cells() -> list[dict]:
         db = _open_registry_readonly()
         columns = {row[1] for row in db.execute("PRAGMA table_info(cells)")}
         prewarm_expr = "COALESCE(prewarm, 0)" if "prewarm" in columns else "0"
+        stale_expr = (
+            "refresh_stale_after_s" if "refresh_stale_after_s" in columns else "NULL"
+        )
         rows = db.execute(
             "SELECT id, name, path, corpus_path, cell_type, description, "
             "source_url, checksum, "
@@ -588,7 +683,8 @@ def list_cells() -> list[dict]:
             "created_at, updated_at, COALESCE(unlisted, 0) as unlisted, "
             "COALESCE(allow_external,0) AS allow_external, "
             "COALESCE(active, 1) as active, "
-            f"{prewarm_expr} as prewarm "
+            f"{prewarm_expr} as prewarm, "
+            f"{stale_expr} as refresh_stale_after_s "
             "FROM cells ORDER BY name"
         ).fetchall()
         db.close()
@@ -709,15 +805,22 @@ def classify_refresh_state(cell: dict, now: datetime | None = None) -> dict:
     if last_dt:
         age_s = max(0, int((now - last_dt).total_seconds()))
 
-    # Give a running refresh at least 10 minutes, and otherwise two full
-    # intervals, before declaring the registry state stale.
-    stale_after_s = max(interval_s * 2, 600) if interval_s else 600
+    # A running refresh is stale when it outlives the budget its cell declares
+    # (refresh_stale_after_s, declared per cell from flex/limits.py when
+    # the cell is registered or the registry opened).  A row read without one
+    # (a read-only registry that predates this) is never classed stale.
+    declared_stale = cell.get('refresh_stale_after_s')
+    try:
+        stale_after_s = int(declared_stale) if declared_stale else None
+    except (TypeError, ValueError):
+        stale_after_s = None
     is_running = status == 'running'
     is_error = (status or '').startswith('error')
     running_age_s = (max(0, int((now - started_dt).total_seconds()))
                      if started_dt else None)
     stale_running = bool(
-        is_running and running_age_s is not None and running_age_s > stale_after_s)
+        is_running and stale_after_s is not None
+        and running_age_s is not None and running_age_s > stale_after_s)
 
     due = False
     if lifecycle == 'refresh':
@@ -795,13 +898,13 @@ def discover_refreshable() -> list[dict]:
                    COALESCE(refresh_pending,0) AS refresh_pending,
                    COALESCE(reconciliation_required,0) AS reconciliation_required,
                    COALESCE(unlisted, 0) as unlisted,
-                   COALESCE(active, 1) as active
+                   COALESCE(active, 1) as active,
+                   refresh_stale_after_s
             FROM cells
             WHERE lifecycle = 'refresh'
               AND refresh_interval IS NOT NULL
               AND (refresh_script IS NOT NULL OR refresh_module IS NOT NULL)
               AND COALESCE(active, 1) = 1
-              AND COALESCE(unlisted, 0) = 0
         """).fetchall()
         db.close()
         for r in rows:
@@ -831,9 +934,6 @@ def discover_watched() -> list[dict]:
             WHERE lifecycle = 'watch'
               AND watch_path IS NOT NULL
               AND COALESCE(active, 1) = 1
-              AND (COALESCE(unlisted, 0) = 0
-                   OR refresh_module IS NOT NULL
-                   OR refresh_script IS NOT NULL)
         """).fetchall()
         db.close()
         for r in rows:
@@ -897,7 +997,7 @@ def mark_refresh_failed(name: str, error: str, *, pending: int | None = None,
     try:
         db = _open_registry()
         ts = timestamp or datetime.now(timezone.utc).isoformat()
-        message = str(error)[:500]
+        message = str(error)
         db.execute(
             "UPDATE cells SET refresh_status=?, refresh_error=?, "
             "refresh_pending=COALESCE(?,refresh_pending), "

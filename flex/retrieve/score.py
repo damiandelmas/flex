@@ -27,7 +27,7 @@ def parse_modifiers(modifier_str: str, extra_boundaries: Optional[set] = None) -
         decay[:N]            temporal decay (optional N-day half-life)
         suppress:TEXT        contrastive — demote similarity to TEXT
         from:TEXT to:TEXT    trajectory — direction through embedding space
-        pool:N               candidate count (default 500)
+        pool:N               candidate count (unbounded unless set)
 
     Unknown tokens are collected and passed through for external consumers.
     """
@@ -42,6 +42,8 @@ def parse_modifiers(modifier_str: str, extra_boundaries: Optional[set] = None) -
         'trajectory_from': None,
         'trajectory_to': None,
         'extra_tokens': [],
+        # {token: {param: text}} for tokens written ``name:key=value,...``
+        'token_params': {},
     }
 
     if not modifier_str:
@@ -117,7 +119,14 @@ def parse_modifiers(modifier_str: str, extra_boundaries: Optional[set] = None) -
         elif token.startswith('centroid:'):
             result['like'] = token.split(':', 1)[1].split(',')
         else:
-            result['extra_tokens'].append(token)
+            name, sep, spec = token.partition(':')
+            if sep and extra_boundaries and name in extra_boundaries:
+                # A registered structural token with parameters.
+                from flex.modules.query._tokens import parse_token_params
+                result['extra_tokens'].append(name)
+                result['token_params'][name] = parse_token_params(spec)
+            else:
+                result['extra_tokens'].append(token)
 
     return result
 
@@ -129,10 +138,11 @@ def score_candidates(
     query_vec: np.ndarray,
     *,
     timestamps: Optional[np.ndarray] = None,
+    windows: Optional[tuple] = None,
     pre_filter_ids: Optional[set] = None,
     not_like_vec: Optional[np.ndarray] = None,
     diverse: bool = False,
-    limit: int = 10,
+    limit: Optional[int] = 10,
     oversample: int = 200,
     mask: Optional[np.ndarray] = None,
     threshold: float = 0.0,
@@ -142,6 +152,7 @@ def score_candidates(
     embed_fn=None,
     embed_doc_fn=None,
     token_resolver=None,
+    diagnostics: Optional[dict] = None,
 ) -> List[Dict[str, Any]]:
     """Score and select candidates with composable landscape modulations.
 
@@ -155,10 +166,13 @@ def score_candidates(
         id_to_idx: {id: row_index} mapping.
         query_vec: Query embedding (dims,), will be normalized.
         timestamps: Optional (n,) float64 epoch seconds for temporal decay.
+        windows: Optional (window_matrix, window_owner): the per-window vectors
+            of chunks embedded as several windows, owner = row in ``matrix``.
+            A chunk with windows scores as its best window.
         pre_filter_ids: Set of IDs to restrict search (from SQL pre-filter).
         not_like_vec: Negative query for contrastive demotion.
         diverse: Enable MMR diversity selection.
-        limit: Max results.
+        limit: Max results; ``None`` returns every candidate.
         oversample: Candidate pool size for diversity/contrastive.
         mask: Boolean mask (n,) — True = include.
         threshold: Minimum cosine similarity cutoff.
@@ -167,6 +181,8 @@ def score_candidates(
         config: Cell config dict from _meta (vec:* keys).
         embed_fn: Embedding function for query-space text.
         embed_doc_fn: Embedding function for document-space text.
+        diagnostics: Optional dict the caller passes in; filled with facts the
+            scores alone do not carry (``timestamp_unknown``).
 
     Returns:
         List of {id, score} sorted by score desc.
@@ -243,6 +259,12 @@ def score_candidates(
 
     # 1. Matrix multiply — all similarities at once
     similarities = active_matrix @ query_vec
+    if windows is not None and windows[0] is not None and len(windows[0]):
+        window_matrix, window_owner = windows
+        best = np.full(matrix.shape[0], -np.inf, dtype=np.float32)
+        np.maximum.at(best, window_owner, window_matrix @ query_vec)
+        best_here = best if indices is None else best[indices]
+        similarities = np.where(np.isfinite(best_here), best_here, similarities)
 
     # === ABSENT-TOPIC SIGNAL (Issue 3) ===
     # Capture the raw cosine distribution over the (pre-filtered) candidate pool
@@ -274,17 +296,27 @@ def score_candidates(
         # Temporal decay: exponential N-day half-life. `decay:0` is the
         # documented explicit off switch; None means use the cell default.
         if modifiers.get('recent') and active_timestamps is not None:
-            if np.any(active_timestamps > 0):
+            # A row with no usable timestamp (NaN, or 0.0 from older
+            # artifacts) has no age: it is left undecayed and counted, never
+            # treated as a document from 1970.
+            known_ts = np.isfinite(active_timestamps) & (active_timestamps > 0)
+            if np.any(known_ts):
                 requested = modifiers.get('recent_days')
                 half_life = float(
                     cfg.get('vec:recent:half_life', 30)
                     if requested is None else requested
                 )
                 if half_life > 0:
+                    safe_ts = np.where(known_ts, active_timestamps, time.time())
                     days_ago = np.maximum(
-                        (time.time() - active_timestamps) / 86400.0, 0.0
+                        (time.time() - safe_ts) / 86400.0, 0.0
                     )
-                    similarities *= np.exp2(-days_ago / half_life)
+                    similarities *= np.where(
+                        known_ts, np.exp2(-days_ago / half_life), 1.0
+                    )
+                    if diagnostics is not None:
+                        diagnostics['timestamp_unknown'] = int(
+                            np.count_nonzero(~known_ts))
 
         # Contrastive from modifier string — multiple suppress tokens compose additively
         for unlike_text in (modifiers.get('unlike') or []):
@@ -322,6 +354,10 @@ def score_candidates(
             not_like_vec = not_like_vec / nl_norm
         neg_sims = active_matrix @ not_like_vec
         similarities -= 0.5 * neg_sims
+
+    # No bound unless the caller set one: every candidate is returned.
+    if limit is None:
+        limit = len(similarities)
 
     # Get candidate pool
     pool_size = oversample if diverse else limit
@@ -362,13 +398,12 @@ def score_candidates(
         """Attach _-prefixed columns to result dicts."""
         if not extra_enrichments:
             return
-        cand_list = list(cand_indices)
+        position_of = {int(idx): pos for pos, idx in enumerate(cand_indices)}
         for r in results_list:
             orig_idx = active_id_to_idx.get(r['id'])
-            if orig_idx is not None and orig_idx in cand_list:
-                pos = cand_list.index(orig_idx)
-                if pos in extra_enrichments:
-                    r.update(extra_enrichments[pos])
+            pos = position_of.get(orig_idx) if orig_idx is not None else None
+            if pos is not None and pos in extra_enrichments:
+                r.update(extra_enrichments[pos])
 
     # 3. MMR diversity — iterative selection (returns MMR scores)
     if diverse and len(top_indices) > 1:

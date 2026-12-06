@@ -64,28 +64,51 @@ def _mask_sql_data(sql: str) -> str:
     return "".join(masked)
 
 
-def _find_self_call(sql: str) -> tuple[int, int, str] | None:
-    code = _mask_sql_data(sql)
-    match = re.search(r"\bself\s*\(", code, re.IGNORECASE)
-    if match is None:
-        return None
-    before = code[:match.start()].rstrip().upper()
-    if not (before.endswith("FROM") or before.endswith("JOIN") or before.endswith(",")):
-        return None
+def _find_self_calls(sql: str) -> list[tuple[int, int, str]]:
+    """Every ``self(...)`` call in executable SQL, in order.
 
-    start = match.end() - 1
-    depth = 0
-    i = start
-    while i < len(code):
-        char = code[i]
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                return match.start(), i + 1, sql[start + 1:i].strip()
-        i += 1
-    return None
+    A call is recognised wherever SQL accepts a relation or an expression:
+    after FROM, JOIN or a comma, but equally inside parentheses.  Names that
+    only end in ``self`` and qualified names (``x.self(``) are not calls.
+    """
+    code = _mask_sql_data(sql)
+    calls: list[tuple[int, int, str]] = []
+    for match in re.finditer(r"\bself\s*\(", code, re.IGNORECASE):
+        if code[:match.start()].rstrip().endswith("."):
+            continue
+        start = match.end() - 1
+        depth = 0
+        i = start
+        while i < len(code):
+            char = code[i]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    calls.append((match.start(), i + 1, sql[start + 1:i].strip()))
+                    break
+            i += 1
+    # A call nested inside another call's quoted scope is data, already
+    # masked above; calls that overlap an earlier one are its arguments.
+    calls.sort()
+    kept: list[tuple[int, int, str]] = []
+    for call in calls:
+        if kept and call[0] < kept[-1][1]:
+            continue
+        kept.append(call)
+    return kept
+
+
+def _relation_names(index: int) -> tuple[str, str]:
+    """Temp relations for the ``index``-th self() call of one query.
+
+    The first call keeps the documented names; each further call gets its own
+    numbered pair so every call carries its own scope.
+    """
+    if index == 0:
+        return SELF_TABLE, CONTENT_VIEW
+    return f"{SELF_TABLE}_{index + 1}", f"{CONTENT_VIEW}_{index + 1}"
 
 
 def _selection_sql(inner: str, seed: RuntimeSeed) -> tuple[str | None, str | None]:
@@ -100,10 +123,9 @@ def _selection_sql(inner: str, seed: RuntimeSeed) -> tuple[str | None, str | Non
         )
     if not (len(inner) >= 2 and inner[0] == "'" and inner[-1] == "'"):
         return None, "self() accepts zero arguments or one quoted SELECT statement"
-    scope = inner[1:-1].replace("''", "'").strip()
-    if not scope.upper().startswith(("SELECT", "WITH")):
-        return None, "self() selection must be read-only SELECT or WITH SQL"
-    return scope, None
+    # What the selection may do is decided by the read-only authorizer it runs
+    # under (see materialize_self), not by the word it starts with.
+    return inner[1:-1].replace("''", "'").strip(), None
 
 
 def _install_runtime(db: sqlite3.Connection, seed: RuntimeSeed) -> None:
@@ -178,18 +200,20 @@ def _install_self_objects(
     db: sqlite3.Connection,
     rows: list[dict],
     cells: dict[str, MaterializedCell],
+    table: str = SELF_TABLE,
+    content: str = CONTENT_VIEW,
 ) -> None:
     relation = db.execute(
-        "SELECT type FROM sqlite_temp_master WHERE name = ?", (CONTENT_VIEW,)
+        "SELECT type FROM sqlite_temp_master WHERE name = ?", (content,)
     ).fetchone()
     if relation:
         db.execute(
             f"DROP {'VIEW' if relation[0] == 'view' else 'TABLE'} "
-            f"temp.{CONTENT_VIEW}"
+            f"temp.{content}"
         )
-    db.execute(f"DROP TABLE IF EXISTS temp.{SELF_TABLE}")
+    db.execute(f"DROP TABLE IF EXISTS temp.{table}")
     db.execute(
-        f"CREATE TEMP TABLE {SELF_TABLE} ("
+        f"CREATE TEMP TABLE {table} ("
         "selection_id INTEGER PRIMARY KEY, "
         "target_cell_id TEXT NOT NULL, target_cell_name TEXT NOT NULL, "
         "cell_alias TEXT NOT NULL, target_object_id TEXT NOT NULL, "
@@ -197,7 +221,7 @@ def _install_self_objects(
         "selection_reason TEXT NOT NULL)"
     )
     db.executemany(
-        f"INSERT INTO {SELF_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 index,
@@ -214,10 +238,25 @@ def _install_self_objects(
     )
 
 
+# A cell declares how its own content reads through self() by defining these
+# views in its schema.  Where a cell declares nothing, the long-standing
+# projection over its ``messages`` (sessions) or ``_raw_chunks`` (objects)
+# applies, and a cell that has neither is refused by name.
+#
+#   _self_session_content(session_id, target_object_id, source_order,
+#                         created_at, native_type, content)
+#   _self_object_content(target_object_id, parent_object_id, created_at,
+#                        native_type, content)
+SESSION_CONTENT_DECLARATION = "_self_session_content"
+OBJECT_CONTENT_DECLARATION = "_self_object_content"
+
+
 def _install_content_view(
     db: sqlite3.Connection,
     rows: list[dict],
     cells: dict[str, MaterializedCell],
+    table: str = SELF_TABLE,
+    content: str = CONTENT_VIEW,
 ) -> str | None:
     pieces: list[str] = []
     for cell_id in dict.fromkeys(row["target_cell_id"] for row in rows):
@@ -231,33 +270,69 @@ def _install_content_view(
             if row["target_cell_id"] == cell_id
         }
         if "session" in kinds:
-            if not _has_relation(db, cell.alias, "messages"):
-                return f"selected session cell has no messages relation: {cell.cell_name}"
-            pieces.append(
-                "SELECT s.selection_id, "
-                f"{cell_id_sql} AS target_cell_id, {cell_name_sql} AS target_cell_name, "
-                "m.id AS target_object_id, m.session_id AS parent_object_id, "
-                "'message' AS target_object_type, m.position AS source_order, "
-                "m.created_at AS created_at, m.type AS native_type, m.content AS content "
-                f"FROM {SELF_TABLE} s JOIN {alias}.messages m "
-                "ON s.target_object_type = 'session' "
-                f"AND s.target_cell_id = {cell_id_sql} "
-                "AND m.session_id = s.target_object_id"
-            )
+            if _has_relation(db, cell.alias, SESSION_CONTENT_DECLARATION):
+                pieces.append(
+                    "SELECT s.selection_id, "
+                    f"{cell_id_sql} AS target_cell_id, {cell_name_sql} AS target_cell_name, "
+                    "m.target_object_id AS target_object_id, "
+                    "m.session_id AS parent_object_id, "
+                    "'message' AS target_object_type, m.source_order AS source_order, "
+                    "m.created_at AS created_at, m.native_type AS native_type, "
+                    "m.content AS content "
+                    f"FROM {table} s JOIN {alias}.{SESSION_CONTENT_DECLARATION} m "
+                    "ON s.target_object_type = 'session' "
+                    f"AND s.target_cell_id = {cell_id_sql} "
+                    "AND m.session_id = s.target_object_id"
+                )
+            elif _has_relation(db, cell.alias, "messages"):
+                pieces.append(
+                    "SELECT s.selection_id, "
+                    f"{cell_id_sql} AS target_cell_id, {cell_name_sql} AS target_cell_name, "
+                    "m.id AS target_object_id, m.session_id AS parent_object_id, "
+                    "'message' AS target_object_type, m.position AS source_order, "
+                    "m.created_at AS created_at, m.type AS native_type, m.content AS content "
+                    f"FROM {table} s JOIN {alias}.messages m "
+                    "ON s.target_object_type = 'session' "
+                    f"AND s.target_cell_id = {cell_id_sql} "
+                    "AND m.session_id = s.target_object_id"
+                )
+            else:
+                return (
+                    f"selected session cell {cell.cell_name} declares no "
+                    f"{SESSION_CONTENT_DECLARATION} view and has no messages relation"
+                )
         if "object" in kinds:
-            if not _has_relation(db, cell.alias, "_raw_chunks"):
-                return f"selected object cell has no _raw_chunks relation: {cell.cell_name}"
-            pieces.append(
-                "SELECT s.selection_id, "
-                f"{cell_id_sql} AS target_cell_id, {cell_name_sql} AS target_cell_name, "
-                "c.id AS target_object_id, NULL AS parent_object_id, "
-                "'object' AS target_object_type, s.source_order AS source_order, "
-                "c.timestamp AS created_at, NULL AS native_type, c.content AS content "
-                f"FROM {SELF_TABLE} s JOIN {alias}._raw_chunks c "
-                "ON s.target_object_type = 'object' "
-                f"AND s.target_cell_id = {cell_id_sql} "
-                "AND c.id = s.target_object_id"
-            )
+            if _has_relation(db, cell.alias, OBJECT_CONTENT_DECLARATION):
+                pieces.append(
+                    "SELECT s.selection_id, "
+                    f"{cell_id_sql} AS target_cell_id, {cell_name_sql} AS target_cell_name, "
+                    "c.target_object_id AS target_object_id, "
+                    "c.parent_object_id AS parent_object_id, "
+                    "'object' AS target_object_type, s.source_order AS source_order, "
+                    "c.created_at AS created_at, c.native_type AS native_type, "
+                    "c.content AS content "
+                    f"FROM {table} s JOIN {alias}.{OBJECT_CONTENT_DECLARATION} c "
+                    "ON s.target_object_type = 'object' "
+                    f"AND s.target_cell_id = {cell_id_sql} "
+                    "AND c.target_object_id = s.target_object_id"
+                )
+            elif _has_relation(db, cell.alias, "_raw_chunks"):
+                pieces.append(
+                    "SELECT s.selection_id, "
+                    f"{cell_id_sql} AS target_cell_id, {cell_name_sql} AS target_cell_name, "
+                    "c.id AS target_object_id, NULL AS parent_object_id, "
+                    "'object' AS target_object_type, s.source_order AS source_order, "
+                    "c.timestamp AS created_at, NULL AS native_type, c.content AS content "
+                    f"FROM {table} s JOIN {alias}._raw_chunks c "
+                    "ON s.target_object_type = 'object' "
+                    f"AND s.target_cell_id = {cell_id_sql} "
+                    "AND c.id = s.target_object_id"
+                )
+            else:
+                return (
+                    f"selected object cell {cell.cell_name} declares no "
+                    f"{OBJECT_CONTENT_DECLARATION} view and has no _raw_chunks relation"
+                )
 
     body = " UNION ALL ".join(pieces) if pieces else (
         "SELECT NULL AS selection_id, NULL AS target_cell_id, "
@@ -269,38 +344,20 @@ def _install_content_view(
     # SQLite cannot persist a cross-database view in every supported build.
     # Materialize only the selected canonical rows into a query-local table;
     # the owning cells remain attached and authoritative.
-    db.execute(f"CREATE TEMP TABLE {CONTENT_VIEW} AS {body}")
+    db.execute(f"CREATE TEMP TABLE {content} AS {body}")
     return None
 
 
-def materialize_self(
+def _lower_one(
     db: sqlite3.Connection,
-    sql: str,
-    *,
-    context: MaterializationContext | None = None,
-    restore_authorizer=None,
-) -> str:
-    """Lower ``self()`` and self temp-relation references for one query."""
-    call = _find_self_call(sql)
-    if call is None and SELF_TABLE not in sql and CONTENT_VIEW not in sql:
-        return sql
-    if call is None:
-        existing = {
-            row[0] for row in db.execute(
-                "SELECT name FROM sqlite_temp_master "
-                "WHERE name IN (?, ?)", (SELF_TABLE, CONTENT_VIEW)
-            )
-        }
-        if {SELF_TABLE, CONTENT_VIEW}.issubset(existing):
-            return sql
-    context = context or MaterializationContext()
-    try:
-        seed = resolve_runtime_seed(environ=context.environ)
-    except ValueError as exc:
-        return _json_error(str(exc))
-
-    _install_runtime(db, seed)
-    inner = call[2] if call else ""
+    inner: str,
+    seed: RuntimeSeed,
+    context: MaterializationContext,
+    restore_authorizer,
+    table: str,
+    content: str,
+) -> str | None:
+    """Select and install one self() scope.  Returns an error JSON or None."""
     scope_sql, error = _selection_sql(inner, seed)
     if error:
         return _json_error(error)
@@ -330,12 +387,60 @@ def materialize_self(
         return _json_error(error)
 
     try:
-        _install_self_objects(db, rows, cells)
-        error = _install_content_view(db, rows, cells)
+        _install_self_objects(db, rows, cells, table, content)
+        error = _install_content_view(db, rows, cells, table, content)
     except sqlite3.DatabaseError as exc:
         return _json_error(f"self materialization failed: {exc}")
     if error:
         return _json_error(error)
-    if call is None:
+    return None
+
+
+def materialize_self(
+    db: sqlite3.Connection,
+    sql: str,
+    *,
+    context: MaterializationContext | None = None,
+    restore_authorizer=None,
+) -> str:
+    """Lower every ``self()`` call and self temp-relation reference of a query.
+
+    Each call carries its own scope.  The first lowers to
+    ``_flex_self_objects`` with content in ``_flex_self_content``; the n-th
+    lowers to ``_flex_self_objects_n`` and ``_flex_self_content_n``.
+    """
+    calls = _find_self_calls(sql)
+    if not calls and SELF_TABLE not in sql and CONTENT_VIEW not in sql:
         return sql
-    return sql[:call[0]] + SELF_TABLE + sql[call[1]:]
+    if not calls:
+        existing = {
+            row[0] for row in db.execute(
+                "SELECT name FROM sqlite_temp_master "
+                "WHERE name IN (?, ?)", (SELF_TABLE, CONTENT_VIEW)
+            )
+        }
+        if {SELF_TABLE, CONTENT_VIEW}.issubset(existing):
+            return sql
+    context = context or MaterializationContext()
+    try:
+        seed = resolve_runtime_seed(environ=context.environ)
+    except ValueError as exc:
+        return _json_error(str(exc))
+
+    _install_runtime(db, seed)
+    if not calls:
+        error = _lower_one(
+            db, "", seed, context, restore_authorizer, SELF_TABLE, CONTENT_VIEW
+        )
+        return error if error else sql
+
+    names = [_relation_names(i) for i in range(len(calls))]
+    for (start, end, inner), (table, content) in zip(calls, names):
+        error = _lower_one(
+            db, inner, seed, context, restore_authorizer, table, content
+        )
+        if error:
+            return error
+    for (start, end, _inner), (table, _content) in reversed(list(zip(calls, names))):
+        sql = sql[:start] + table + sql[end:]
+    return sql

@@ -344,18 +344,19 @@ def _insert_pi_chunk(conn: sqlite3.Connection, chunk: dict[str, Any], raw: Any) 
     )
     if chunk.get("target_file") and chunk.get("content"):
         tool = str(chunk.get("tool_name") or "").lower()
-        if tool in {"write", "edit", "str_replace", "read", "view"}:
-            try:
-                _ingest_file_body(
-                    conn,
-                    chunk["id"],
-                    chunk["target_file"],
-                    chunk["content"],
-                    chunk["doc_id"],
-                    chunk["timestamp"],
-                )
-            except Exception as exc:
-                print(f"[pi] file-body enrichment failed: {exc}", file=sys.stderr)
+        # Every file-touching tool feeds the derived file-body index; the raw
+        # entry is stored above either way. A failure propagates: it must not
+        # be printed and then covered by a recorded receipt.
+        if tool in {"write", "edit", "multiedit", "str_replace", "read", "view",
+                    "grep", "glob"}:
+            _ingest_file_body(
+                conn,
+                chunk["id"],
+                chunk["target_file"],
+                chunk["content"],
+                chunk["doc_id"],
+                chunk["timestamp"],
+            )
     tool = str(chunk.get("tool_name") or "").lower()
     if (
         soma_enrich_operation
@@ -532,7 +533,7 @@ def _session_metadata(entries: list[dict[str, Any]], active: set[str]) -> dict[s
         for key, value in _usage_values(usage).items():
             metadata["usage"][key] += value
     if metadata["title"] is None and metadata["first_user_prompt"]:
-        metadata["title"] = str(metadata["first_user_prompt"])[:160]
+        metadata["title"] = str(metadata["first_user_prompt"])
     return metadata
 
 

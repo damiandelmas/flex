@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
+import sys
 from pathlib import Path
 
 
@@ -81,8 +82,12 @@ def _source_from_entry(entry, *, source_kind: str, source_field: str, source_ord
     codex_home = Path(entry["codex_home"]).expanduser() if entry.get("codex_home") else None
     sessions_dir = Path(entry["sessions_dir"]).expanduser() if entry.get("sessions_dir") else None
     if codex_home is None:
-        if sessions_dir is None or sessions_dir.name != "sessions":
+        if sessions_dir is None:
+            print(f"[codex] extra source entry names neither codex_home nor sessions_dir: {entry!r}",
+                  file=sys.stderr)
             return None
+        # A declared sessions directory is accepted whatever it is called; its
+        # parent is the Codex home (state_db defaults beside it).
         codex_home = sessions_dir.parent
     if sessions_dir is None:
         sessions_dir = codex_home / "sessions"

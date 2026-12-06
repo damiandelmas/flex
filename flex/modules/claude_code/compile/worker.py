@@ -194,6 +194,43 @@ _TARGET_FILE_KEYS = {
     'MultiEdit': 'file_path', 'NotebookEdit': 'notebook_path',
     'Grep': 'path', 'Glob': 'path',
 }
+# Input keys that carry a path, tried in order for any tool not named above
+# (MCP file tools, LS, future tools). The call's own key names decide, not a
+# fixed list of seven tools.
+_PATH_INPUT_KEYS = ('file_path', 'notebook_path', 'path', 'filepath', 'file')
+
+
+def _input_strings(value) -> list[str]:
+    """Every non-empty string inside a tool input, in order."""
+    found: list[str] = []
+    if isinstance(value, str):
+        if value:
+            found.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.extend(_input_strings(item))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(_input_strings(item))
+    return found
+
+
+def _tool_target_file(tool_name: str, tool_input) -> str | None:
+    """The file a tool call touches, from the call's own input."""
+    if not isinstance(tool_input, dict):
+        return None
+    key = _TARGET_FILE_KEYS.get(tool_name)
+    if key and tool_input.get(key):
+        return tool_input.get(key)
+    for candidate in _PATH_INPUT_KEYS:
+        value = tool_input.get(candidate)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+# Tools that launch a subagent. Claude Code renamed Task to Agent; both carry
+# the same input and the same agentId result.
+_DELEGATING_TOOLS = ('Task', 'Agent')
 
 # Global embedder — stays warm
 _embedder = None
@@ -251,7 +288,7 @@ def _peek_vector_contract(conn: sqlite3.Connection):
     return "nomic-v1.5-fp32"
 
 
-def _encode_for_cell(conn: sqlite3.Connection, texts):
+def _encode_for_cell(conn: sqlite3.Connection, texts, return_windows: bool = False):
     """Embed documents in the vector space declared by this cell's tag.
 
     Coding-agent ingestion predates the shared tag-aware pipeline and used the
@@ -271,15 +308,37 @@ def _encode_for_cell(conn: sqlite3.Connection, texts):
         # backlog is retried on a later semantic sweep.
         from flex.semantic_client import encode_via_service
 
-        return encode_via_service(
-            texts,
+        from flex.limits import cell_window_tokens
+        _kw = dict(
             model=tag or "minilm",
             mode="document",
             dim=768 if tag in {"nomic-v1.5", "nomic-v1.5-fp32"} else STORE_DIM,
         )
+        _window = cell_window_tokens(conn)  # the cell's own declaration
+        from flex.compile.embed import _cell_tag as _stamped_tag
+        if _window is None and tag is not None and _stamped_tag(conn) is None:
+            # A fresh cell is about to be stamped with the process default;
+            # embed under that same value.  An existing cell without a
+            # declaration keeps the behaviour it has.
+            from flex import limits as _lim
+            _window = _lim.declared("FLEX_EMBED_WINDOW_TOKENS")
+        if _window:
+            _kw["window_tokens"] = _window
+        if not return_windows:
+            return encode_via_service(texts, **_kw)
+        from flex.compile.windows import embed_with_windows
+        return embed_with_windows(
+            lambda t, **k: encode_via_service(t, **_kw, **k), texts)
+
+    from flex.compile.windows import embed_with_windows
+
+    def _done(embedder_fn, **kw):
+        if return_windows:
+            return embed_with_windows(embedder_fn, texts, **kw)
+        return embedder_fn(texts, **kw)
 
     if tag in (None, 'minilm'):
-        return encode(texts)
+        return _done(encode)
 
     # Explicit compiler/maintenance calls retain the historical in-process
     # path.  This is not a daemon fallback: service-only mode never reaches it.
@@ -291,7 +350,7 @@ def _encode_for_cell(conn: sqlite3.Connection, texts):
         from flex.compile.embed import ensure_initial_vector_contract
         ensure_initial_vector_contract(conn)
     embed_doc = _resolve_ingest_target(conn)[0]
-    return embed_doc(texts, batch_size=64)
+    return _done(embed_doc, batch_size=64)
 
 
 # JSONL path cache — one rglob populates, subsequent lookups are O(1).
@@ -389,22 +448,27 @@ def update_source_stats(conn: sqlite3.Connection, session_id: str, chunk: dict):
     cur = conn.cursor()
     ts = chunk['timestamp']
 
-    cur.execute("""
-        UPDATE _raw_sources
-        SET message_count = message_count + 1,
-            start_time = CASE
-                WHEN start_time IS NULL THEN ?
-                WHEN ? < start_time THEN ?
-                ELSE start_time
-            END,
-            end_time = ?,
-            duration_minutes = CASE
-                WHEN start_time IS NOT NULL AND ? > start_time
-                THEN (? - start_time) / 60
-                ELSE duration_minutes
-            END
-        WHERE source_id = ?
-    """, (ts, ts, ts, ts, ts, ts, session_id))
+    if ts is None:
+        # No timestamp from the source: count the message, leave the span alone.
+        cur.execute("UPDATE _raw_sources SET message_count = message_count + 1 "
+                    "WHERE source_id = ?", (session_id,))
+    else:
+        cur.execute("""
+            UPDATE _raw_sources
+            SET message_count = message_count + 1,
+                start_time = CASE
+                    WHEN start_time IS NULL THEN ?
+                    WHEN ? < start_time THEN ?
+                    ELSE start_time
+                END,
+                end_time = ?,
+                duration_minutes = CASE
+                    WHEN start_time IS NOT NULL AND ? > start_time
+                    THEN (? - start_time) / 60
+                    ELSE duration_minutes
+                END
+            WHERE source_id = ?
+        """, (ts, ts, ts, ts, ts, ts, session_id))
 
     # Set title from first user prompt (only if title is still NULL)
     if chunk.get('type') == 'user_prompt':
@@ -417,7 +481,7 @@ def update_source_stats(conn: sqlite3.Connection, session_id: str, chunk: dict):
                     UPDATE _raw_sources
                     SET title = ?
                     WHERE source_id = ? AND title IS NULL
-                """, (clean[:250], session_id))
+                """, (clean, session_id))
 
 
 def _ensure_core_tables(conn: sqlite3.Connection):
@@ -665,15 +729,34 @@ def _ensure_content_tables(conn: sqlite3.Connection):
 
 
 
-def _store_content_raw(conn: sqlite3.Connection, chunk_id: str, raw: str,
+def _store_content_raw(conn: sqlite3.Connection, chunk_id: str, raw,
                        tool_name: str, ts: int):
-    """Store raw content — no size cap. SHA-256 dedup."""
-    raw = raw.encode('utf-8', errors='surrogatepass').decode('utf-8', errors='replace')
-    h = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    """Store raw content — no size cap. SHA-256 dedup.
+
+    ``raw`` is text or the exact bytes of the source. The hash is always over
+    the true bytes. Text that is valid UTF-8 is stored as text; bytes that are
+    not (a file backup in another encoding, a lone surrogate) are stored as
+    they are, as a BLOB, never replaced with U+FFFD.
+    """
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+    else:
+        try:
+            data = raw.encode('utf-8')
+        except UnicodeEncodeError:
+            try:
+                data = raw.encode('utf-8', errors='surrogateescape')
+            except UnicodeEncodeError:
+                data = raw.encode('utf-8', errors='surrogatepass')
+    h = hashlib.sha256(data).hexdigest()
+    try:
+        value = data.decode('utf-8')
+    except UnicodeDecodeError:
+        value = data
     conn.execute(
         "INSERT OR IGNORE INTO _raw_content "
         "(hash, content, tool_name, byte_length, first_seen) VALUES (?,?,?,?,?)",
-        (h, raw, tool_name, len(raw), ts)
+        (h, value, tool_name, len(data), ts)
     )
     # ordinal = capture order within the chunk; role labels what the body IS.
     # One chunk may carry several bodies: call args, the payload, then exit status.
@@ -684,7 +767,7 @@ def _store_content_raw(conn: sqlite3.Connection, chunk_id: str, raw: str,
         role = 'backup'
     elif tool_name and tool_name.endswith('_end'):
         role = 'status'
-    elif ordinal == 0 and raw.lstrip()[:1] == '{':
+    elif ordinal == 0 and data.lstrip()[:1] == b'{':
         role = 'input'
     else:
         role = 'output'
@@ -695,6 +778,46 @@ def _store_content_raw(conn: sqlite3.Connection, chunk_id: str, raw: str,
     )
 
 
+def ensure_ingest_debt(conn: sqlite3.Connection) -> None:
+    """The table where a failed load step is recorded instead of only printed."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _ingest_debt (
+            source_id TEXT,
+            stage TEXT NOT NULL,
+            ref TEXT,
+            detail TEXT,
+            noted_at INTEGER
+        )
+    """)
+
+
+def record_ingest_debt(conn: sqlite3.Connection, source_id, stage: str,
+                       ref, exc) -> None:
+    """Note a step that failed while loading, so the loss is visible in SQL.
+
+    Printing alone left the failure invisible once the receipt advanced. This
+    never raises: a debt row must not turn one failure into two.
+    """
+    record_ingest_debt_reason(conn, source_id, stage, ref,
+                              f"{type(exc).__name__}: {exc}")
+
+
+def record_ingest_debt_reason(conn: sqlite3.Connection, source_id, stage: str,
+                              ref, reason: str) -> None:
+    """Note a step that was declined by a declared limit, with its reason."""
+    try:
+        ensure_ingest_debt(conn)
+        conn.execute(
+            "INSERT INTO _ingest_debt (source_id, stage, ref, detail, noted_at) "
+            "VALUES (?,?,?,?,?)",
+            (source_id, stage, None if ref is None else str(ref),
+             reason, int(time.time())),
+        )
+    except Exception as debt_error:
+        print(f"[worker] could not record ingest debt ({stage}): {debt_error}",
+              file=sys.stderr)
+
+
 def _ingest_file_body(conn: sqlite3.Connection, parent_chunk_id: str,
                       target_file: str, content: str, session_id: str,
                       ts: int) -> int:
@@ -702,13 +825,23 @@ def _ingest_file_body(conn: sqlite3.Connection, parent_chunk_id: str,
 
     Sub-chunks get IDs like {parent_chunk_id}:fb:{position} and are inserted
     into _raw_chunks with embedding=NULL (picked up by _batch_embed_chunks).
-    Content-hash dedup: same file rewritten keeps only the latest version.
+    Content-hash dedup: the same content seen twice in a row adds nothing;
+    changed content adds a new version and keeps the earlier ones.
 
     Returns number of sub-chunks inserted.
     """
-    from flex.compile.chunkers import chunk_file_body, MIN_BODY_SIZE, MAX_BODY_SIZE
+    from flex.compile.chunkers import chunk_file_body, max_body_size
 
-    if not content or len(content) < MIN_BODY_SIZE or len(content) > MAX_BODY_SIZE:
+    ceiling = max_body_size()
+    if not content:
+        return 0
+    if ceiling is not None and len(content) > ceiling:
+        # A declared ceiling skips the body, and the skip is recorded: the
+        # file is named in _ingest_debt with its size and the limit.
+        record_ingest_debt_reason(
+            conn, session_id, 'file_body_skipped', parent_chunk_id,
+            f"body_over_declared_limit: {target_file} is {len(content)} "
+            f"chars, FLEX_FILE_BODY_MAX_CHARS={ceiling}")
         return 0
 
     # Content-hash dedup — truncated SHA-256
@@ -720,28 +853,9 @@ def _ingest_file_body(conn: sqlite3.Connection, parent_chunk_id: str,
     if existing and existing[0] == content_hash:
         return 0  # identical content, skip
 
-    # Delete old fb sub-chunks for this file.
-    #
-    # GLOB, not LIKE. SQLite's LIKE is case-insensitive by default, which
-    # DISABLES the index optimization — `WHERE id LIKE 'parent:fb:%'` is a full
-    # SCAN of _raw_chunks (944k rows here), and this runs three times per file
-    # body, i.e. per Read/Edit/Write tool result. GLOB is case-sensitive, so the
-    # same prefix becomes `SEARCH ... USING COVERING INDEX (id>? AND id<?)`.
-    # Verified with EXPLAIN QUERY PLAN: LIKE -> SCAN, GLOB -> SEARCH. Semantics
-    # are identical here because the prefix is a literal chunk id; the only
-    # metacharacters LIKE and GLOB disagree on (_ vs ?, [ ]) cannot appear in a
-    # `{uuid}:{n}:{sha}` id, and `*` is inert inside the literal prefix.
-    if existing:
-        old_parent = existing[1]
-        conn.execute(
-            "DELETE FROM _raw_chunks WHERE id GLOB ?",
-            (f"{old_parent}:fb:*",))
-        conn.execute(
-            "DELETE FROM _edges_source WHERE chunk_id GLOB ?",
-            (f"{old_parent}:fb:*",))
-        conn.execute(
-            "DELETE FROM _types_file_body WHERE chunk_id GLOB ?",
-            (f"{old_parent}:fb:*",))
+    # Earlier versions of the file keep their sub-chunks: each lives under the
+    # tool call that carried it, so every version stays indexed. Only the
+    # per-file index below points at the latest.
 
     # Chunk by language
     chunks = chunk_file_body(content, target_file)
@@ -796,7 +910,7 @@ def _strip_line_numbers(text: str) -> str:
 def _normalize_tool_result(content) -> str | None:
     """Normalize tool_result content to string."""
     if isinstance(content, str):
-        return content if content else None
+        return content
     if isinstance(content, list):
         parts = []
         for item in content:
@@ -1017,20 +1131,50 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     """, (session_id,))
     last_num = cur.fetchone()[0]
 
-    # H7 — bound memory on pathological JSONL files. Anything over 512MB
-    # streams line-by-line; smaller files still use readlines() for speed.
-    _MAX_JSONL_BYTES = 512 * 1024 * 1024
+    # H7 — bound memory on pathological JSONL files. The file is read whole
+    # (raw lines, then decoded lines), so its size is a declared resource
+    # value: FLEX_SESSION_FILE_MAX_BYTES (flex/limits.py, 0 = none).  A larger
+    # file is refused, visibly: it is recorded in _ingest_debt and printed, and
+    # it is not read.
     try:
         _jsize = Path(jsonl_path).stat().st_size
-        with open(jsonl_path, 'r') as f:
-            if _jsize > _MAX_JSONL_BYTES:
-                print(f"[worker] {jsonl_path.name}: {_jsize // (1024*1024)}MB — streaming",
-                      file=sys.stderr)
-                lines = list(f)  # iterate file object (one line at a time)
-            else:
-                lines = f.readlines()
     except Exception:
         return 0
+    from flex import limits as _limits
+    _max_session_bytes = _limits.declared("FLEX_SESSION_FILE_MAX_BYTES")
+    if _max_session_bytes is not None and _jsize > _max_session_bytes:
+        _reason = (f"session_file_over_declared_limit: {Path(jsonl_path).name} is "
+                   f"{_jsize} bytes, FLEX_SESSION_FILE_MAX_BYTES={_max_session_bytes}")
+        print(f"[worker] refused {_reason}", file=sys.stderr)
+        ensure_ingest_debt(conn)
+        if not conn.execute(
+            "SELECT 1 FROM _ingest_debt WHERE source_id = ? AND stage = ? AND detail = ?",
+            (session_id, 'claude_code.session_file_refused', _reason),
+        ).fetchone():
+            record_ingest_debt_reason(conn, session_id,
+                                      'claude_code.session_file_refused',
+                                      str(jsonl_path), _reason)
+        return 0
+    try:
+        with open(jsonl_path, 'rb') as f:
+            raw_lines = list(f)
+    except Exception:
+        return 0
+    # Decode line by line: one line with invalid UTF-8 no longer fails the whole
+    # session. Such a line is decoded with replacement characters and noted as
+    # debt (its exact bytes are not representable as text).
+    lines = []
+    _invalid_utf8_lines = []
+    for _n, _b in enumerate(raw_lines, 1):
+        try:
+            lines.append(_b.decode('utf-8'))
+        except UnicodeDecodeError:
+            lines.append(_b.decode('utf-8', errors='replace'))
+            _invalid_utf8_lines.append(_n)
+    del raw_lines
+    for _n in _invalid_utf8_lines:
+        record_ingest_debt(conn, session_id, 'claude_code.invalid_utf8_line', _n,
+                           UnicodeDecodeError('utf-8', b'', 0, 1, 'invalid bytes replaced'))
 
     # Claude records launch context directly in the JSONL. Source rows are
     # created before parsing so older capture left primary_cwd empty; recover
@@ -1058,6 +1202,10 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     ua_parent_links = []      # (entry_uuid, parent_uuid) from user/assistant only
 
     _ensure_content_tables(conn)
+    native_records = []       # (line, type, uuid, parent_uuid, timestamp, text) of every parsed line
+    backup_edge_items = []    # (msg_id, file_path, backup_file_name, content_hash)
+    error_tool_uses = set()   # tool_use ids whose result carried is_error
+    status_items = []         # (tool_use_id, tool_name, json text) of toolUseResult bodies
 
     for line_num, line in enumerate(lines, 1):
         if line_num <= last_num:
@@ -1065,6 +1213,7 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
+            native_records.append((line_num, '_unparsed', None, None, None, line))
             continue
 
         entry_type = entry.get('type')
@@ -1082,12 +1231,15 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         # Parse timestamp (used by all entry types)
         ts_int = int(time.time())
         timestamp = entry.get('timestamp')
+        _native_ts = None
         if timestamp:
             try:
                 dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
                 ts_int = int(dt.timestamp())
+                _native_ts = ts_int
             except Exception:
                 pass
+        native_records.append((line_num, entry_type, _eu, _pu, _native_ts, line))
 
         # --- File history snapshots → cache old_blob_hash + raw_content ---
         if entry_type == 'file-history-snapshot':
@@ -1121,6 +1273,9 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                             content = backup_path.read_bytes()
                             header = f"blob {len(content)}\0".encode()
                             file_hashes[filepath] = hashlib.sha1(header + content).hexdigest()
+                            backup_edge_items.append((
+                                msg_id, filepath, backup_name,
+                                hashlib.sha256(content).hexdigest()))
                             # Store actual file content (pre-edit snapshot).
                             # Anchored to msg_id (the entry_uuid of the
                             # user/assistant line this snapshot belongs to),
@@ -1132,7 +1287,12 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                             # under chunk_id here queued content/edges for a
                             # chunk that would never materialize (proven
                             # orphan mechanism, ~5% of the observed defect).
-                            text = content.decode('utf-8', errors='replace')
+                            # The backup's exact bytes: hashed as read, stored as
+                            # text when valid UTF-8 and as bytes otherwise.
+                            try:
+                                text = content.decode('utf-8')
+                            except UnicodeDecodeError:
+                                text = content
                             snapshot_content_items.append((msg_id, text, '_file_backup', ts_int))
                         except Exception:
                             pass
@@ -1150,7 +1310,7 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                 cur.execute("""
                     UPDATE _raw_sources SET title = ?
                     WHERE source_id = ?
-                """, (custom_title[:250], session_id))
+                """, (custom_title, session_id))
             continue
 
         # --- progress → extract delegation signals (first per agent), then skip ---
@@ -1211,7 +1371,7 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     tool_use_id = item.get('id', '')
                     tool_use_id_map[tool_use_id] = tool_name
                     tool_use_to_chunk[tool_use_id] = chunk_id
-                    if tool_name == 'Task':
+                    if tool_name in _DELEGATING_TOOLS:
                         tool_use_agent_type[tool_use_id] = tool_input.get('subagent_type')
 
                     # Scope exclusion — skip excluded tools
@@ -1220,12 +1380,10 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
 
                     # Store full tool input in _raw_content
                     raw = json.dumps(tool_input)
-                    if len(raw) > 10:
-                        tool_content_items.append((chunk_id, raw, tool_name, ts_int))
+                    tool_content_items.append((chunk_id, raw, tool_name, ts_int))
 
                     # Extract target_file
-                    target_key = _TARGET_FILE_KEYS.get(tool_name)
-                    target_file = tool_input.get(target_key) if target_key else None
+                    target_file = _tool_target_file(tool_name, tool_input)
 
                     tool_ops_for_line.append((tool_name, tool_input, target_file))
 
@@ -1278,7 +1436,13 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     if _excluded_tool(tool_name):
                         continue
                     raw = _normalize_tool_result(item.get('content'))
-                    if raw and len(raw) > 10:
+                    if item.get('is_error'):
+                        error_tool_uses.add(tool_use_id)
+                    if entry.get('toolUseResult') is not None:
+                        status_items.append((
+                            tool_use_id, tool_name,
+                            json.dumps(entry['toolUseResult'], ensure_ascii=False)))
+                    if raw is not None:
                         # Anchor to the originating tool_use's chunk, not this
                         # reply line's own chunk_id. A 'user' line whose
                         # content is ONLY tool_result items (no text) never
@@ -1307,14 +1471,14 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                                 if ops_cid == result_chunk and ops_tn == tool_name:
                                     target_file = ops_tf
                                     break
-                            if target_file and len(raw) > 50:
+                            if target_file:
                                 # Strip cat -n line number prefixes from Read output
                                 # Format: "    1\tcontent" or "1\tcontent"
                                 clean = _strip_line_numbers(raw) if tool_name == 'Read' else raw
                                 fb_items.append((result_chunk, target_file, clean, ts_int))
 
                     # Detect Task delegations from tool_result
-                    if tool_name == 'Task' and raw:
+                    if tool_name in _DELEGATING_TOOLS and raw is not None:
                         agent_match = re.search(r'agentId: ([a-f0-9]+)', raw)
                         if agent_match:
                             spawned = f"agent-{agent_match.group(1)}"
@@ -1326,10 +1490,16 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         # --- Build chunk content ---
         text_content = '\n'.join(text_parts) if text_parts else None
 
-        # Tool-only chunks: assistant lines with tool_use but no text
+        # Thinking-only lines: the thinking body is stored against this line's
+        # chunk (tool_content_items above), so the chunk must exist. Without it
+        # the body pointed at a chunk id that was never written.
         if not text_content and not tool_ops_for_line:
-            continue
-        if not text_content and tool_ops_for_line:
+            if not thinking_parts:
+                continue
+            text_content = '\n'.join(thinking_parts)
+            chunk_type = 'thinking'
+            role = 'assistant'
+        elif not text_content and tool_ops_for_line:
             content_parts = []
             for tool_name, tool_input, target_file in tool_ops_for_line:
                 content_parts.append(tool_name)
@@ -1351,10 +1521,16 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     query = tool_input.get('query', '')
                     if query:
                         content_parts.append(query)
-                if tool_name == 'Task':
+                if tool_name in _DELEGATING_TOOLS:
                     prompt = tool_input.get('prompt', '')
                     if prompt:
                         content_parts.append(prompt)
+                # Every other string the call carried is searchable too (Edit
+                # new text, TodoWrite items, MCP and Skill arguments): the
+                # named fields above are not a list of what counts.
+                for extra in _input_strings(tool_input):
+                    if extra not in content_parts:
+                        content_parts.append(extra)
             text_content = ' '.join(content_parts)
             chunk_type = 'tool_call'
             role = 'assistant'
@@ -1480,14 +1656,18 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     print(f"[worker] Chunk insert error: {e}", file=sys.stderr)
         else:
             texts = [c['content'] for c in new_chunks]
-            embeddings = _encode_for_cell(conn, texts)
+            embeddings, chunk_windows = _encode_for_cell(
+                conn, texts, return_windows=True)
             from flex.compile.embed import ensure_initial_vector_contract
             ensure_initial_vector_contract(conn)
+            from flex.compile.windows import ensure_window_table, store_windows
+            ensure_window_table(conn)
 
-            for chunk, emb in zip(new_chunks, embeddings):
+            for chunk, emb, wins in zip(new_chunks, embeddings, chunk_windows):
                 try:
                     chunk['embedding'] = serialize_f32(emb)
                     if insert_chunk_atom(conn, chunk):
+                        store_windows(conn, chunk['id'], wins)
                         update_source_stats(conn, chunk['doc_id'], chunk)
                         inserted += 1
                 except Exception as e:
@@ -1503,6 +1683,12 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
             """, (chunk_id, tool_name, target_file, success, cwd, git_branch))
         except Exception as e:
             print(f"[worker] Tool ops insert error: {e}", file=sys.stderr)
+
+    # --- Success comes from the tool's own error flag ---
+    for _tuid in error_tool_uses:
+        _cid = tool_use_to_chunk.get(_tuid)
+        if _cid:
+            cur.execute("UPDATE _edges_tool_ops SET success = 0 WHERE chunk_id = ?", (_cid,))
 
     # --- Write SOMA identity edges ---
     if soma_insert_edges:
@@ -1557,6 +1743,18 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         except Exception as e:
             print(f"[worker] Tool content store error: {e}", file=sys.stderr)
 
+    # --- The tool's own result record (stdout, stderr, interrupted, ...) ---
+    _stored_status = set()
+    for _tuid, _tname, _body in status_items:
+        _cid = tool_use_to_chunk.get(_tuid)
+        if _cid and (_cid, _body) not in _stored_status:
+            _stored_status.add((_cid, _body))
+            try:
+                _store_content_raw(conn, _cid, _body, f"{_tname}_end", None)
+            except Exception as e:
+                print(f"[worker] Tool status store error: {e}", file=sys.stderr)
+                record_ingest_debt(conn, session_id, 'claude_code.status', _cid, e)
+
     # --- Store file-history-snapshot content, anchored to the real chunk ---
     # snapshot_content_items carries (msg_id, ...) where msg_id is the
     # entry_uuid of the user/assistant line the snapshot belongs to — resolve
@@ -1582,12 +1780,58 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
             except Exception as e:
                 print(f"[worker] Snapshot content store error: {e}", file=sys.stderr)
 
+        # Path-to-backup key for every manifest entry: bodies are stored once
+        # by hash, but the file each belonged to is kept here.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS _edges_file_backup (
+                chunk_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                backup_file_name TEXT,
+                content_hash TEXT,
+                PRIMARY KEY (chunk_id, file_path, backup_file_name)
+            )""")
+        for msg_id, fpath, bname, chash in backup_edge_items:
+            _cid = _uuid_to_chunk.get(msg_id) or (cur.execute(
+                "SELECT chunk_id FROM _types_message WHERE entry_uuid = ? LIMIT 1",
+                (msg_id,)).fetchone() or [None])[0]
+            if _cid:
+                conn.execute(
+                    "INSERT OR IGNORE INTO _edges_file_backup VALUES (?,?,?,?)",
+                    (_cid, fpath, bname, chash))
+
     # --- Ingest file body sub-chunks for Write tools ---
     for parent_id, tfile, fb_content, ts in fb_items:
         try:
             _ingest_file_body(conn, parent_id, tfile, fb_content, session_id, ts)
         except Exception as e:
             print(f"[worker] File body ingest error: {e}", file=sys.stderr)
+
+    # Every parsed line that produced no chunk (tool-result carriers, progress,
+    # system, attachment, queue and other entries) is kept as the source wrote
+    # it, with its uuid and parent, so counts reconcile to the file and lineage
+    # walks do not stop at an entry that was never stored.
+    _chunk_lines = {c['chunk_number'] for c in new_chunks}
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _raw_entries (
+            source_id TEXT NOT NULL,
+            line_number INTEGER NOT NULL,
+            entry_type TEXT,
+            entry_uuid TEXT,
+            parent_uuid TEXT,
+            timestamp INTEGER,
+            content TEXT NOT NULL,
+            PRIMARY KEY (source_id, line_number)
+        )""")
+    for _ln, _et, _eu2, _pu2, _ts2, _text in native_records:
+        if _ln in _chunk_lines:
+            continue
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO _raw_entries VALUES (?,?,?,?,?,?,?)",
+                (session_id, _ln, _et, _eu2, _pu2, _ts2, _text))
+        except Exception as e:
+            print(f"[worker] Native entry store error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, 'claude_code.raw_entry', _ln, e)
 
     # Projection maintenance happens after tool/content/SOMA writes so the row
     # is a committed observation, not an early guess from the message chunk.
@@ -2023,7 +2267,11 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
 
         texts = [r[1] for r in rows]
         _batch_t0 = time.time()
-        embeddings = _enc(texts) if _enc is not None else _encode_for_cell(conn, texts)
+        if _enc is not None:
+            from flex.compile.windows import embed_with_windows
+            embeddings, _windows = embed_with_windows(_enc, texts)
+        else:
+            embeddings, _windows = _encode_for_cell(conn, texts, return_windows=True)
         _batch_s = time.time() - _batch_t0
 
         if _enc is None:
@@ -2032,11 +2280,17 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
             ensure_initial_vector_contract(conn)
         # Publish only into the row as selected: one replaced or embedded by
         # another writer during the encode keeps its own state.
-        _written = conn.executemany(
-            "UPDATE _raw_chunks SET embedding = ? "
-            "WHERE id = ? AND embedding IS NULL AND content = ?",
-            [(serialize_f32(emb), r[0], r[1]) for emb, r in zip(embeddings, rows)]
-        ).rowcount
+        from flex.compile.windows import ensure_window_table, store_windows
+        ensure_window_table(conn)
+        _written = 0
+        for emb, wins, r in zip(embeddings, _windows, rows):
+            _upd = conn.execute(
+                "UPDATE _raw_chunks SET embedding = ? "
+                "WHERE id = ? AND embedding IS NULL AND content = ?",
+                (serialize_f32(emb), r[0], r[1])).rowcount
+            if _upd:
+                store_windows(conn, r[0], wins)
+                _written += _upd
         from flex.retrieve.vector_generation import bump_vector_generation
         bump_vector_generation(conn, "_raw_chunks")
         conn.commit()
@@ -2203,7 +2457,7 @@ def _heal_delegations(conn: sqlite3.Connection) -> int:
         SELECT DISTINCT es.source_id
         FROM _edges_tool_ops t
         JOIN _edges_source es ON t.chunk_id = es.chunk_id
-        WHERE t.tool_name = 'Task'
+        WHERE t.tool_name IN ('Task', 'Agent')
         AND es.source_id NOT IN (
             SELECT DISTINCT parent_source_id
             FROM _edges_delegations
@@ -2238,7 +2492,7 @@ def _heal_delegations(conn: sqlite3.Connection) -> int:
 
         for line_num_0, line in enumerate(lines):
             line_num = line_num_0 + 1
-            if 'Task' not in line:
+            if 'Task' not in line and 'Agent' not in line:
                 continue
             try:
                 e = json.loads(line)
@@ -2257,7 +2511,7 @@ def _heal_delegations(conn: sqlite3.Connection) -> int:
             msg = e.get('message', {})
             for block in msg.get('content', []):
                 if isinstance(block, dict) and block.get('type') == 'tool_use' \
-                        and block.get('name') == 'Task':
+                        and block.get('name') in _DELEGATING_TOOLS:
                     tuid = block.get('id', '')
                     at = block.get('input', {}).get('subagent_type')
                     tool_use_info[tuid] = (line_num, ts_int, at)

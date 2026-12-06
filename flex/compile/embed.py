@@ -48,10 +48,19 @@ def _resolve_ingest_target(db):
 
     tag = _cell_tag(db)
     dim = 768 if tag in ('nomic-v1.5', 'nomic-v1.5-fp32') else STORE_DIM
+    from flex.limits import cell_window_tokens
     from flex.semantic_client import document_encoder, service_only_enabled
+    # The window is the cell's own declaration (_meta vec:window_tokens).  A
+    # cell that predates it keeps the embedder's own window, as before.
+    window = cell_window_tokens(db)
     if service_only_enabled():
-        return document_encoder(tag, dim), dim, tag
+        # A cell with no vec:model tag is a legacy MiniLM cell (see above); the
+        # client itself never chooses a model.
+        return document_encoder(tag or 'minilm', dim, window_tokens=window), dim, tag
     _, embed_doc = _query_embedder_for(tag, serve_dim=dim)
+    if window:
+        _embed_doc = embed_doc
+        embed_doc = lambda texts, **kw: _embed_doc(texts, **{"window_tokens": window, **kw})
     return embed_doc, dim, tag
 
 
@@ -66,6 +75,7 @@ def ensure_initial_vector_contract(db) -> str | None:
     if tag is not None:
         return tag
 
+    # (a NEW cell also declares its window below, with the model)
     vector_tables = [
         table for table in ("_raw_chunks", "_raw_sources")
         if _has_table(db, table)
@@ -101,6 +111,8 @@ def ensure_initial_vector_contract(db) -> str | None:
         f"INSERT INTO {relation}(key,value) VALUES('embedding_dim','768') "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
     )
+    from flex.limits import declare_cell_window_tokens
+    declare_cell_window_tokens(db)
     return "nomic-v1.5-fp32"
 
 
@@ -228,12 +240,17 @@ def _python_embed(db, batch_size=64, commit_every=500, enrich_fn=None):
         if enrich_fn is not None:
             texts = [enrich_fn(t) for t in texts]
 
-        embeddings = embed_doc(texts, batch_size=batch_size)
+        from flex.compile.windows import (
+            embed_with_windows, ensure_window_table, store_windows)
+        embeddings, windows = embed_with_windows(
+            embed_doc, texts, batch_size=batch_size)
+        ensure_window_table(db)
 
         for i, chunk_id in enumerate(chunk_ids):
             blob = embeddings[i].astype(np.float32).tobytes()
             db.execute("UPDATE _raw_chunks SET embedding = ? WHERE id = ?",
                        (blob, chunk_id))
+            store_windows(db, chunk_id, windows[i])
 
         from flex.retrieve.vector_generation import bump_vector_generation
         bump_vector_generation(db, "_raw_chunks")

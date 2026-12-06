@@ -7,9 +7,27 @@ FlexVec can reuse this file with its own adapter scaffolding.
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 from collections.abc import Callable
+
+
+def json_default(value):
+    """JSON form of the values SQLite can hold that JSON cannot.
+
+    A BLOB renders as a labelled object carrying its bytes in base64 and its
+    length, so a reader can tell a blob from text and recover it exactly.  The
+    form is part of the result contract (see the engine's query-result
+    documentation).  Anything else falls back to ``str``.
+    """
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        return {
+            "blob_base64": base64.b64encode(raw).decode("ascii"),
+            "bytes": len(raw),
+        }
+    return str(value)
 
 
 # SQLite authorizer action codes. Keep numeric constants here so the kernel can
@@ -52,6 +70,9 @@ _MATERIALIZE_PRAGMAS = frozenset(
     {
         "data_version",
         "database_list",
+        # Read-only column introspection. VectorCache.load_from_db calls it when a
+        # query materializer builds its matrix. Final queries already allow it.
+        "table_info",
     }
 )
 
@@ -118,7 +139,12 @@ def register_query_prefix(prefix: str) -> None:
 
 
 def is_bare_text(query: str) -> bool:
-    """Return True when a query is neither SQL nor a preset expression."""
+    """Return True when a query looks like prose rather than SQL.
+
+    This never refuses a query on its own.  ``execute_query`` hands every
+    statement to SQLite and consults this only to decorate a syntax error that
+    SQLite itself has reported.
+    """
     q = query.strip()
     if q.startswith("@"):
         return False
@@ -174,8 +200,12 @@ def execute_query(
     *,
     preset_executor: Callable[[sqlite3.Connection, str], str] | None = None,
     materializer: Callable[[sqlite3.Connection, str], str] | None = None,
+    parameters: dict | None = None,
 ) -> str:
     """Execute a read-only SQL query and return JSON text.
+
+    ``parameters`` is a dict of named values bound to ``:name`` placeholders,
+    passed to SQLite with the types it was given.
 
     The optional callables are adapter hooks. Flex passes preset and
     materializer implementations; FlexVec can pass only the materializer it
@@ -187,9 +217,6 @@ def execute_query(
         if preset_executor is None:
             return json.dumps({"error": "Presets unavailable."})
         return preset_executor(db, sql)
-
-    if is_bare_text(sql):
-        return bare_text_error(sql)
 
     if materializer is not None:
         try:
@@ -207,13 +234,19 @@ def execute_query(
 
     try:
         db.set_authorizer(search_authorizer)
-        rows = db.execute(sql).fetchall()
+        rows = db.execute(sql, parameters or {}).fetchall()
         results = [dict(r) for r in rows]
-        return json.dumps(results, indent=2, default=str)
+        return json.dumps(results, indent=2, default=json_default)
     except sqlite3.DatabaseError as e:
         err_str = str(e)
         if "not authorized" in err_str.lower():
             return json.dumps({"error": "Write operations not allowed"})
+        if isinstance(e, sqlite3.OperationalError) and is_bare_text(sql):
+            # SQLite could not read it either: add the usual pointers to
+            # SQL, keyword() and vec_ops() to its own error.
+            hint = json.loads(bare_text_error(sql))
+            hint["error"] = f'Not valid SQL: "{sql}" (SQLite: {err_str})'
+            return json.dumps(hint)
         return json.dumps({"error": err_str})
     finally:
         db.set_authorizer(None)

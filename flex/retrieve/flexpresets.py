@@ -11,14 +11,15 @@ code: late-bind @callers/@impact via _symbols) reinstalled on every (re)build.
 
 Validation is fail-closed PER ENTRY — a bad entry is skipped with a reason, the rest install.
 
-SELECT-only is enforced in two layers (defense in depth):
-  1. install-time (here): a STATIC, late-bind-tolerant check — the SQL is shape-checked
+Read-only is decided by authority, not by a word list:
+  1. install-time (here): a STATIC, late-bind-tolerant SHAPE check — the SQL is read
      without executing it or requiring its referenced tables to exist (critical: a code
-     cell's @callers references `_symbols`, built later). We reject anything that isn't a
-     pure SELECT/WITH read.
-  2. runtime: every preset still runs through the existing read-only SQLite authorizer
-     (flex/retrieve/keyword.py::_SELECT_ONLY) at execution — the ultimate guard. The static
-     check just refuses to store an obviously-mutating preset in the first place.
+     cell's @callers references `_symbols`, built later). Each statement must be a
+     SELECT/WITH read whose main statement is a SELECT (a WITH ... DELETE is not).
+     No keyword is forbidden by name: `replace(...)` is a string function.
+  2. runtime: every preset runs through the read-only SQLite authorizer
+     (flex/mcp_core.py::search_authorizer) at execution — the guard that decides what
+     may be written, whatever the SQL says.
 """
 
 from __future__ import annotations
@@ -32,15 +33,10 @@ SUPPORTED_VERSION = 1
 # Preset name == the @name invocation token.
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
-# Statements that mutate or escape the read sandbox. Scanned as whole words against the
-# comment/string-stripped skeleton, so a column named `updated_at` or a LIKE '%update%'
-# body never trips them.
-_FORBIDDEN = (
-    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE",
-    "ATTACH", "DETACH", "PRAGMA", "REINDEX", "VACUUM", "TRIGGER", "ANALYZE",
-)
-_FORBIDDEN_RE = re.compile(r"\b(" + "|".join(_FORBIDDEN) + r")\b", re.IGNORECASE)
 _STARTS_READ_RE = re.compile(r"^\s*(WITH|SELECT)\b", re.IGNORECASE)
+_MAIN_STATEMENT_RE = re.compile(
+    r"\b(SELECT|VALUES|INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE
+)
 
 
 @dataclass
@@ -84,9 +80,29 @@ def _strip_sql(sql: str) -> str:
     return "".join(out)
 
 
+def _main_statement_keyword(stmt: str) -> str | None:
+    """The first statement keyword outside every parenthesis: the main statement
+    of a WITH ... query (parentheses hold the CTE bodies and function calls)."""
+    depth = 0
+    i, n = 0, len(stmt)
+    while i < n:
+        c = stmt[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            m = _MAIN_STATEMENT_RE.match(stmt, i)
+            if m and (i == 0 or not (stmt[i - 1].isalnum() or stmt[i - 1] == "_")):
+                return m.group(1).upper()
+        i += 1
+    return None
+
+
 def _sql_is_read_only(sql: str) -> tuple[bool, str]:
-    """Static, late-bind-tolerant SELECT-only check. Does NOT execute the SQL or require
-    its tables to exist. Returns (ok, reason)."""
+    """Static, late-bind-tolerant shape check: SELECT/WITH reads only. Does NOT execute
+    the SQL or require its tables to exist.  The runtime authorizer is the guard that
+    decides what may be written.  Returns (ok, reason)."""
     skeleton = _strip_sql(sql)
     statements = [s.strip() for s in skeleton.split(";") if s.strip()]
     if not statements:
@@ -94,9 +110,12 @@ def _sql_is_read_only(sql: str) -> tuple[bool, str]:
     for stmt in statements:
         if not _STARTS_READ_RE.match(stmt):
             return False, "sql must be a SELECT/WITH read (multi-statement blocks: each @query must be SELECT/WITH)"
-        m = _FORBIDDEN_RE.search(stmt)
-        if m:
-            return False, f"forbidden keyword '{m.group(1).upper()}' — presets are read-only"
+        main = _main_statement_keyword(stmt)
+        if main not in ("SELECT", "VALUES"):
+            return False, (
+                f"main statement is {main or 'not a SELECT'} — presets are reads "
+                "(a WITH query must end in a SELECT)"
+            )
     return True, ""
 
 

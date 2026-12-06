@@ -235,6 +235,12 @@ def _reembed_chunks(conn, embed_doc_fn, batch_size: int, commit_every: int,
       cursor is local to this call) but that costs nothing: it only ever
       runs against the TMP copy, and any failure before `os.replace` discards
       the TMP wholesale."""
+    from flex.limits import cell_window_tokens
+    _window = cell_window_tokens(conn)  # the cell's own declared window, if any
+    if _window:
+        _inner = embed_doc_fn
+        embed_doc_fn = lambda texts, **kw: _inner(
+            texts, **{"window_tokens": _window, **kw})
     total = conn.execute("SELECT COUNT(*) FROM _raw_chunks").fetchone()[0]
     embedded = 0
     last_rowid = 0
@@ -258,7 +264,11 @@ def _reembed_chunks(conn, embed_doc_fn, batch_size: int, commit_every: int,
 
         ids = [r[1] for r in rows]
         texts = [r[2] or "" for r in rows]
-        vectors = embed_doc_fn(texts, batch_size=batch_size)
+        from flex.compile.windows import (
+            embed_with_windows, ensure_window_table, store_windows)
+        vectors, chunk_windows = embed_with_windows(
+            embed_doc_fn, texts, batch_size=batch_size)
+        ensure_window_table(conn)
 
         for i, chunk_id in enumerate(ids):
             blob = np.asarray(vectors[i], dtype=np.float32).tobytes()
@@ -275,6 +285,7 @@ def _reembed_chunks(conn, embed_doc_fn, batch_size: int, commit_every: int,
                     f"expected {STORE_DIM}d")
             conn.execute("UPDATE _raw_chunks SET embedding = ? WHERE id = ?",
                          (blob, chunk_id))
+            store_windows(conn, chunk_id, chunk_windows[i])
         conn.commit()
         embedded += len(ids)
 

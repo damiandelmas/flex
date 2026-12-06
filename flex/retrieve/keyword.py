@@ -246,6 +246,7 @@ def materialize_keyword(db, sql: str) -> str:
         # temp table is still alive (before the finally drops it).
         matched_words, dropped_words = _probe_keyword_tokens(
             db, term, sanitized, scope_table, hidden_visibility_table)
+        dropped_words = _with_short_words(term, dropped_words)
     except Exception as e:
         return json.dumps({"error": f"keyword() search failed: {e}"})
     finally:
@@ -276,12 +277,21 @@ def materialize_keyword(db, sql: str) -> str:
     # the corpus — the in-band signal Issue 1 was missing.
     matched_json = json.dumps(matched_words)
     dropped_json = json.dumps(dropped_words)
+    # notices: what this result left out by the cell's own policy.
+    notices = []
+    if hidden_visibility_ids:
+        notices.append(
+            f"{len(hidden_visibility_ids)} chunk(s) in hidden sessions are "
+            f"excluded by the cell's visibility policy"
+        )
+    notices_json = json.dumps(notices) if notices else None
     tmp_name = f"_kw_results_{uuid.uuid4().hex[:8]}"
     _create_keyword_result_table(db, tmp_name)
     if rows:
         db.executemany(
-            f"INSERT INTO [{tmp_name}] VALUES (?, ?, ?, ?, ?)",
-            [(r[0], r[1], r[2], matched_json, dropped_json) for r in rows]
+            f"INSERT INTO [{tmp_name}] VALUES (?, ?, ?, ?, ?, ?)",
+            [(r[0], r[1], r[2], matched_json, dropped_json, notices_json)
+             for r in rows]
         )
 
     # Rewrite: replace keyword(...) with temp table name
@@ -298,7 +308,7 @@ def _create_keyword_result_table(db, tmp_name: str, *, world: bool = False):
     """
     columns = (
         "id TEXT PRIMARY KEY, rank REAL, snippet TEXT, "
-        "matched_tokens TEXT, dropped_tokens TEXT"
+        "matched_tokens TEXT, dropped_tokens TEXT, notices TEXT"
     )
     if world:
         columns += ", cell_id TEXT NOT NULL, native_id TEXT NOT NULL"
@@ -318,7 +328,7 @@ def _world_result_table(db, sql: str, call_start: int, call_end: int,
         matched_json = json.dumps(list(matched_words))
         dropped_json = json.dumps(list(dropped_words))
         db.executemany(
-            f"INSERT INTO [{tmp_name}] VALUES (?,?,?,?,?,?,?)",
+            f"INSERT INTO [{tmp_name}] VALUES (?,?,?,?,?,NULL,?,?)",
             [
                 (
                     row["id"], row["rank"], row["snippet"],
@@ -565,7 +575,8 @@ def _materialize_world_keyword(db, sql: str, *, call_start: int, call_end: int,
         return _world_result_table(
             db, sql, call_start, call_end,
             rows=(rows if limit is None else rows[:limit]),
-            matched_words=matched, dropped_words=dropped,
+            matched_words=matched,
+            dropped_words=_with_short_words(term, dropped),
         )
     except Exception as exc:
         return json.dumps({"error": f"keyword() search failed: {exc}"})
@@ -641,7 +652,7 @@ def sanitize_fts5(term: str) -> str:
     """Sanitize a search term for FTS5 MATCH syntax.
 
     Strips punctuation that breaks FTS5 (?, !, @, etc.), drops single-char
-    words, and space-joins (FTS5 default = AND). If the term already contains
+    words (reported in ``dropped_tokens``), and space-joins (FTS5 default = AND). If the term already contains
     FTS5 operators (AND, OR, NOT, NEAR, *), it's passed through as-is to
     preserve intentional FTS5 syntax.
 
@@ -651,21 +662,52 @@ def sanitize_fts5(term: str) -> str:
     Public interface modules call this directly when they lower whole
     expressions to SQL and cannot nest inside the keyword() materializer.
     """
-    # Pass through if it already contains FTS5 operators
-    if re.search(r'\b(AND|OR|NOT|NEAR)\b', term) or '*' in term:
-        return term
-
-    # Apostrophes join a word (what's -> whats); other punctuation is a token
-    # boundary (vec:model -> vec model), not deletion (vecmodel).
-    normalized = re.sub(r"['\u2019]", '', term)
-    words = re.sub(r'[^\w\s.]', ' ', normalized).split()
-    words = [w.strip('.') for w in words]
-    words = [w for w in words if len(w) > 1]
+    split = _split_query_words(term)
+    if split is None:
+        return term  # FTS5 operators: passed through as written
+    _all_words, words = split
     if not words:
         return term  # fall back to raw term, let FTS5 error handling catch it
 
     # Space-join = FTS5 implicit AND (all terms must match)
     return ' '.join(words)
+
+
+def _split_query_words(term: str):
+    """Words of a bare keyword query: ``(all_words, kept_words)``.
+
+    ``None`` when the term uses FTS5 operators and is passed through whole.
+    ``kept_words`` drops single-character words (``all_words`` keeps them) so
+    the caller can report what sanitising removed.
+    """
+    if re.search(r'\b(AND|OR|NOT|NEAR)\b', term) or '*' in term:
+        return None
+    # Apostrophes join a word (what's -> whats); other punctuation is a token
+    # boundary (vec:model -> vec model), not deletion (vecmodel).
+    normalized = re.sub(r"['\u2019]", '', term)
+    words = re.sub(r'[^\w\s.]', ' ', normalized).split()
+    words = [w.strip('.') for w in words]
+    words = [w for w in words if w]
+    return words, [w for w in words if len(w) > 1]
+
+
+def _with_short_words(term: str, dropped: list) -> list:
+    """Add the single-character words sanitising removed to ``dropped``.
+
+    They never reach the index probe, so without this a query like
+    ``'c compiler'`` would silently become ``'compiler'``.
+    """
+    split = _split_query_words(term)
+    if split is None:
+        return list(dropped)
+    all_words, kept = split
+    if not kept:
+        return list(dropped)  # nothing was removed: the raw term is searched
+    out = list(dropped)
+    for word in all_words:
+        if len(word) <= 1 and word not in out:
+            out.append(word)
+    return out
 
 
 # Backwards-compatible alias for pre-public callers.

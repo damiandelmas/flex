@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -20,7 +21,18 @@ from flex.modules.pi.compile.worker import (
 _SIGNATURE_KEY = "pi_source_signature"
 _SIZE_KEY = "pi_source_size"
 _SOURCE_KEY = "pi_source_path"
-_REFRESH_BATCH = 20
+# Sessions refreshed per pass is a declared value, unlimited unless set:
+# FLEX_PI_REFRESH_BATCH (a positive integer). The remainder of a bounded pass
+# is recorded as pending, never dropped.
+_REFRESH_BATCH_ENV = "FLEX_PI_REFRESH_BATCH"
+
+
+def _refresh_batch() -> int | None:
+    raw = os.environ.get(_REFRESH_BATCH_ENV)
+    if raw is None or not raw.strip():
+        return None
+    value = int(raw)
+    return value if value > 0 else None
 
 
 def _source_from_meta(conn: sqlite3.Connection) -> Path:
@@ -136,13 +148,15 @@ def refresh(cell_path: str, graph: bool = False, dry_run: bool = False) -> dict:
         stats = {"sessions": 0, "chunks": 0}
         if structural_changed:
             changed, deleted = _changed_sessions(conn, source)
-            for path in changed[:_REFRESH_BATCH]:
+            batch = _refresh_batch()
+            for path in (changed if batch is None else changed[:batch]):
                 _session_id, chunks, _entries = replace_session(
                     path, conn, ensure_schema=False, stats=stats,
                 )
                 stats["sessions"] += 1
                 stats["chunks"] += chunks
-            for path in deleted[: max(0, _REFRESH_BATCH - stats["sessions"])]:
+            for path in (deleted if batch is None
+                         else deleted[: max(0, batch - stats["sessions"])]):
                 remove_session(path, conn)
                 stats["sessions"] += 1
             pending = max(0, len(changed) + len(deleted) - stats["sessions"])

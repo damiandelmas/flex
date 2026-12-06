@@ -28,6 +28,7 @@ from pathlib import Path
 from mcp.server.lowlevel import Server
 import mcp.types as types
 
+from flex import limits
 from flex.core import get_meta, open_cell_readonly
 from flex.meta import attach_registered_cells
 from flex.mcp_core import execute_query as _execute_mcp_query
@@ -74,6 +75,28 @@ except Exception:
 # Configuration
 # ============================================================
 
+def _declared_limit(name: str, cast=float):
+    """A limit the operator declared in the environment, else None.
+
+    Every mechanism limit in this server is a declared value on the thing it
+    governs and is unlimited unless set.  An unset variable, an empty one, or
+    zero all mean "no limit".  A value that cannot be read is an error, never
+    a silent fall-back to some other number.
+    """
+    if name in limits.SETTINGS:
+        # Resource values carry a declared default, stated in flex/limits.py
+        # and docs/engine-contract.md; the environment overrides it, 0 = none.
+        return limits.declared(name)
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = cast(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
+    return value if value > 0 else None
+
+
 # ============================================================
 # Cell Management
 # ============================================================
@@ -84,17 +107,54 @@ _vec_state: dict = {}
 _vec_locks: dict[str, threading.Lock] = {}  # per-cell locks (avoids global serialization)
 _vec_locks_guard = threading.Lock()  # protects _vec_locks dict creation only
 
-# Debounce VectorCache rebuilds — daemon writes every 2s but embeddings change
-# much less often. Only rebuild if mtime is stale by more than this threshold.
-_VEC_REBUILD_DEBOUNCE_S = 60
+# Freshness of a warm VectorCache is a declared value.  Unset (the default)
+# means a cache that has drifted from its cell is refreshed in the background
+# at once, and any query served from the older matrix meanwhile says so (see
+# _note_vector_staleness).  FLEX_VEC_DEBOUNCE_S and FLEX_VEC_REBUILD_MIN_S let
+# an operator trade freshness for rebuild cost; the notice still applies.
+_VEC_REBUILD_DEBOUNCE_S = _declared_limit("FLEX_VEC_DEBOUNCE_S") or 0.0
 
 
 def _vec_rebuild_min_s() -> float:
-    """Minimum age of a warm cache before generation drift alone rebuilds it."""
+    """Minimum age of a warm cache before generation drift alone rebuilds it.
+
+    Declared by FLEX_VEC_REBUILD_MIN_S; zero unless set.
+    """
+    return _declared_limit("FLEX_VEC_REBUILD_MIN_S") or 0.0
+
+
+# A query served from a matrix that is behind its cell records that here, on
+# the serving thread, and the response says so.  Staleness is never invisible.
+_served = threading.local()
+
+
+def _note_vector_staleness(state, name: str) -> None:
+    built = None
     try:
-        return max(0.0, float(os.environ.get("FLEX_VEC_REBUILD_MIN_S", "300")))
-    except ValueError:
-        return 300.0
+        built = max(
+            (c.loaded_at for c in (state.get('caches') or {}).values()
+             if getattr(c, 'loaded_at', None)),
+            default=None,
+        )
+    except Exception:
+        pass
+    notes = getattr(_served, 'notes', None)
+    if notes is None:
+        notes = _served.notes = []
+    when = (
+        datetime.fromtimestamp(built, timezone.utc).isoformat(timespec='seconds')
+        if built else "an earlier time"
+    )
+    notes.append(
+        f"vectors for {name} are behind the cell: served from the matrix "
+        f"loaded {when}; a refresh is in progress"
+    )
+
+
+def _take_vector_notices() -> list[str]:
+    notes = getattr(_served, 'notes', None) or []
+    _served.notes = []
+    return notes
 
 
 def _vec_drift_within_floor(state, db, now: float | None = None) -> bool:
@@ -163,9 +223,13 @@ def _default_vec_budget_mb() -> int:
 
 # Resident cache budget includes matrices, timestamps, ID strings, list, and
 # dict storage.  It intentionally excludes the separately-observed model owner.
+# The budget is a declared value (FLEX_VEC_BUDGET_MB, default in flex/limits.py,
+# 0 = none).  It counts the matrix and the window vectors (VectorCache.
+# memory_bytes).  _default_vec_budget_mb() is the old computed suggestion; it
+# is not applied.
 _VEC_BUDGET_BYTES = int(
-    os.environ.get('FLEX_VEC_BUDGET_MB', str(_default_vec_budget_mb()))
-) * 1024 * 1024
+    (_declared_limit('FLEX_VEC_BUDGET_MB') or 0) * 1024 * 1024
+)
 
 
 def _state_matrix_bytes(state: dict) -> int:
@@ -220,6 +284,48 @@ _vec_bg_inflight: set[str] = set()
 _vec_bg_guard = threading.Lock()
 
 
+_length_fill_inflight: set[str] = set()
+
+
+def _schedule_length_fill(name: str) -> None:
+    """Complete a cell's cached text lengths off the query path.
+
+    The first fill reads every row's text once, which for a large cell is a
+    long pass over the database. Later builds adopt the saved lengths and look
+    up only the rows that are new.
+    """
+    state = _vec_state.get(name)
+    cache = ((state or {}).get('caches') or {}).get('_raw_chunks')
+    if cache is None:
+        return
+    lengths = getattr(cache, 'content_lengths', None)
+    if lengths is not None and not (lengths < 0).any():
+        return
+    with _vec_bg_guard:
+        if name in _length_fill_inflight:
+            return
+        _length_fill_inflight.add(name)
+
+    def _worker():
+        try:
+            bgdb = _open_query_cell(_db_path(name))
+            try:
+                started = time.time()
+                remaining = cache.load_content_lengths(bgdb, '_raw_chunks', full_scan=True)
+                if remaining is not None:
+                    print(f"[flex-mcp]   {name}: text lengths ready "
+                          f"({remaining} unknown, {time.time() - started:.0f}s)", file=sys.stderr)
+            finally:
+                bgdb.close()
+        except Exception as e:
+            print(f"[flex-mcp]   {name}: text length fill failed: {e}", file=sys.stderr)
+        finally:
+            with _vec_bg_guard:
+                _length_fill_inflight.discard(name)
+
+    threading.Thread(target=_worker, daemon=True, name=f"lengths-{name}").start()
+
+
 def _schedule_vec_refresh(name: str, cell_lock: threading.Lock) -> None:
     """Refresh a cell's VectorCache off the query thread. No-op if one is
     already running for this cell. Uses its OWN connection — sqlite handles are
@@ -266,11 +372,19 @@ def _schedule_vec_refresh(name: str, cell_lock: threading.Lock) -> None:
                         print(f"[flex-mcp]   {name}: vec_cache appended (bg)", file=sys.stderr)
                     else:
                         new_state = _engine_build_vec_state(name, bgdb, cur_mtime)
-                        if new_state:
+                        served = set((state or {}).get('caches') or {})
+                        if new_state and not served <= set(new_state.get('caches') or {}):
+                            # A rebuild that lost a table is not an improvement on
+                            # the matrix being served: keep serving, and say so.
+                            lost = sorted(served - set(new_state.get('caches') or {}))
+                            print(f"[flex-mcp]   {name}: bg rebuild lost {lost}; "
+                                  "keeping the served cache", file=sys.stderr)
+                        elif new_state:
                             new_state['last_used'] = time.time()
                             _vec_state[name] = new_state
                             print(f"[flex-mcp]   {name}: vec_cache rebuilt (bg)", file=sys.stderr)
                             _enforce_vec_budget(current=name)
+                            _schedule_length_fill(name)
                 finally:
                     bgdb.close()
             finally:
@@ -459,6 +573,7 @@ def get_cell(name: str, warm_vec: bool = True):
             ):
                 state['last_used'] = time.time()
                 register_vec_udf(db, state)
+                _note_vector_staleness(state, name)
             else:
                 # Per-cell lock — rebuilding one cell doesn't block queries on others
                 with _vec_locks_guard:
@@ -474,6 +589,7 @@ def get_cell(name: str, warm_vec: bool = True):
                     # fetchall+vstack rebuild no longer runs on the query thread.
                     state['last_used'] = time.time()
                     register_vec_udf(db, state)
+                    _note_vector_staleness(state, name)
                     _schedule_vec_refresh(name, cell_lock)
                 else:
                     # COLD (no cache yet — first warmup or post-eviction): there
@@ -493,6 +609,7 @@ def get_cell(name: str, warm_vec: bool = True):
                                 print(f"[flex-mcp]   {name}: vec_cache warmed"
                                       f" ({list(new_state['caches'].keys())})", file=sys.stderr)
                                 _enforce_vec_budget(current=name)
+                                _schedule_length_fill(name)
 
         yield db
     finally:
@@ -719,6 +836,7 @@ def execute_preset(
     *,
     materializer=None,
     cell: str | None = None,
+    params: dict | None = None,
 ) -> str:
     """Execute a @preset query. Delegates to engine."""
     if not HAS_ENGINE:
@@ -729,6 +847,7 @@ def execute_preset(
         query,
         materializer=materializer,
         cell_name=cell,
+        params=params,
     )
 
 
@@ -748,6 +867,7 @@ def execute_query(
     *,
     cell: str | None = None,
     runtime_environ: dict[str, str] | None = None,
+    params: dict | None = None,
 ) -> str:
     """Execute read-only SQL or @preset on a cell. Returns JSON string."""
     sql = query.strip()
@@ -773,6 +893,7 @@ def execute_query(
                 statement,
                 materializer=materializer,
                 cell=cell,
+                params=params,
             )
     else:
         # Engine-less compatibility builds retain the Phase 1 Meta prelude.
@@ -785,6 +906,7 @@ def execute_query(
         sql,
         preset_executor=preset_executor,
         materializer=materializer,
+        parameters=params,
     )
 
 
@@ -900,11 +1022,11 @@ def _build_tool_schema() -> dict:
                 "type": "string",
                 "description": (
                     "Knowledge cell to query by exact name. Discoverable cells: "
-                    + (", ".join(cell_list) if cell_list else "claude_code")
+                    + (", ".join(cell_list) if cell_list else DEFAULT_CELL)
                     + ". Active unlisted cells are accepted by exact name even though hidden from discovery."
                 ),
-                "default": "claude_code",
-                "examples": cell_list if cell_list else ["claude_code"],
+                "default": DEFAULT_CELL,
+                "examples": cell_list if cell_list else [DEFAULT_CELL],
             },
             "params": {
                 "type": "object",
@@ -923,15 +1045,21 @@ def _build_tool_schema() -> dict:
 server = Server("flex")
 
 
-_LOG_MAX_BYTES = 50 * 1024 * 1024  # 50MB per history file
-_LOG_MAX_AGE_DAYS = 7
+def _log_max_bytes() -> int | None:
+    """Declared size at which a history file rotates (FLEX_QUERY_LOG_MAX_BYTES)."""
+    return _declared_limit("FLEX_QUERY_LOG_MAX_BYTES")
+
+
+def _log_max_age_days() -> float | None:
+    """Declared age at which a history file rotates (FLEX_QUERY_LOG_MAX_AGE_DAYS)."""
+    return _declared_limit("FLEX_QUERY_LOG_MAX_AGE_DAYS")
 
 
 def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
     """Append query to cell's history JSONL. Fire-and-forget.
 
-    Rotation: if the file exceeds 50MB or the oldest entry is >7 days old,
-    rotate to {stem}-history.{date}.jsonl and start fresh.
+    Rotation: if the file exceeds the declared size or its oldest entry the
+    declared age (flex/limits.py), rotate to {stem}-history.{date}.jsonl and start fresh.
     """
     try:
         cell_path = _db_path(cell)
@@ -955,11 +1083,15 @@ def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
         # Rotate if file is too large or too old
         if history_path.exists():
             rotate = False
-            if history_path.stat().st_size > _LOG_MAX_BYTES:
+            max_bytes = _log_max_bytes()
+            max_age_days = _log_max_age_days()
+            if max_bytes is not None and history_path.stat().st_size > max_bytes:
                 rotate = True
             else:
                 # Check age of first line
                 try:
+                    if max_age_days is None:
+                        raise StopIteration
                     with open(history_path, 'r') as f:
                         first_line = f.readline()
                     if first_line:
@@ -967,7 +1099,7 @@ def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
                         if first_ts:
                             from datetime import timedelta
                             first_dt = datetime.fromisoformat(first_ts)
-                            if datetime.now(timezone.utc) - first_dt > timedelta(days=_LOG_MAX_AGE_DAYS):
+                            if datetime.now(timezone.utc) - first_dt > timedelta(days=max_age_days):
                                 rotate = True
                 except Exception:
                     pass
@@ -1104,16 +1236,35 @@ async def _handle_flex_relay(arguments: dict | None) -> list[types.TextContent]:
     }))]
 
 
-_QUERY_TIMEOUT_S = 30  # max seconds per query before cancellation
-_QUERY_CONCURRENCY = max(1, int(os.environ.get("FLEX_QUERY_CONCURRENCY", "4")))
-_QUERY_SEMAPHORE = asyncio.Semaphore(_QUERY_CONCURRENCY)
+# Every limit below is a declared value: a default in flex/limits.py, overridden
+# by the environment (0 = none).
+# The size of a result that reaches the model is Claude Code's own rule to
+# state; this server does not restate it.
+#   FLEX_QUERY_TIMEOUT_S     seconds one query may run before it is cancelled
+#   FLEX_QUERY_CONCURRENCY   queries in flight before further ones are refused
+#   FLEX_GATE_TOKEN_LIMIT    deliver results over this many tokens in windows
+#   FLEX_GATE_FORCE_TOKEN_LIMIT  largest result a gate will hold or return
+_QUERY_TIMEOUT_S = _declared_limit("FLEX_QUERY_TIMEOUT_S")
+_QUERY_CONCURRENCY = _declared_limit("FLEX_QUERY_CONCURRENCY", int)
+_QUERY_SEMAPHORE = (
+    asyncio.Semaphore(_QUERY_CONCURRENCY) if _QUERY_CONCURRENCY else None
+)
 
-# Response gate — prevent large results from eating context window
+# The cell a call addresses when it names none.  Declared here, shown in the
+# tool schema, and used by every entry point.
+DEFAULT_CELL = os.environ.get("FLEX_DEFAULT_CELL") or "claude_code"
+
+# Response gate — off unless declared.  A declared gate delivers a large result
+# as lossless, labelled windows; it never discards rows.
 _CHARS_PER_TOKEN = 3.5
-_GATE_TOKEN_LIMIT = 10_000  # gate results over ~10K tokens
-_GATE_CHAR_LIMIT = int(_GATE_TOKEN_LIMIT * _CHARS_PER_TOKEN)
-_GATE_FORCE_LIMIT = 100_000  # hard cap even with ! prefix (~350KB)
-_GATE_FORCE_CHAR_LIMIT = int(_GATE_FORCE_LIMIT * _CHARS_PER_TOKEN)
+_GATE_TOKEN_LIMIT = _declared_limit("FLEX_GATE_TOKEN_LIMIT", int)
+_GATE_CHAR_LIMIT = (
+    int(_GATE_TOKEN_LIMIT * _CHARS_PER_TOKEN) if _GATE_TOKEN_LIMIT else None
+)
+_GATE_FORCE_LIMIT = _declared_limit("FLEX_GATE_FORCE_TOKEN_LIMIT", int)
+_GATE_FORCE_CHAR_LIMIT = (
+    int(_GATE_FORCE_LIMIT * _CHARS_PER_TOKEN) if _GATE_FORCE_LIMIT else None
+)
 # Presets exempt from the response gate. orient is the introspection entry
 # point — it must always return whole. Aliases mirror engine.execute_preset.
 _UNGATED_PRESETS = frozenset({
@@ -1129,11 +1280,14 @@ def _is_ungated_preset(query: str) -> bool:
     return q[1:].split()[0].lower() in _UNGATED_PRESETS if len(q) > 1 else False
 
 
-_PREVIEW_CHAR_BUDGET = 2000  # max total chars for preview (~500 tokens)
-_CONTINUATION_CHAR_BUDGET = 28_000  # leaves room for structured window metadata
+# Window sizes apply only when a gate is declared.
+_PREVIEW_CHAR_BUDGET = int(os.environ.get("FLEX_GATE_FIRST_WINDOW_CHARS") or 2000)
+_CONTINUATION_CHAR_BUDGET = int(
+    os.environ.get("FLEX_GATE_WINDOW_CHARS") or 28_000
+)
 _RESULT_WINDOWS = ResultWindowStore(
-    ttl_seconds=float(os.environ.get("FLEX_RESULT_WINDOW_TTL", "300")),
-    max_entries=max(1, int(os.environ.get("FLEX_RESULT_WINDOW_COUNT", "32"))),
+    ttl_seconds=_declared_limit("FLEX_RESULT_WINDOW_TTL"),
+    max_entries=_declared_limit("FLEX_RESULT_WINDOW_COUNT", int),
     max_result_chars=_GATE_FORCE_CHAR_LIMIT,
 )
 
@@ -1152,7 +1306,7 @@ def _query_needs_vectors(
     Preset SQL is inspected before execution so custom semantic presets still
     warm on demand.
     """
-    from flex.retrieve.vec_ops import query_uses_vec_ops
+    from flex.retrieve.vec_ops import query_uses_vector_form as query_uses_vec_ops
 
     sql = query.strip().lstrip("!").lstrip()
     if query_uses_vec_ops(sql):
@@ -1183,34 +1337,68 @@ def _query_needs_vectors(
     )
 
 
+def _refuse_oversized_result(result: str) -> str | None:
+    """The refusal for a result over FLEX_RESULT_MAX_BYTES, else None.
+
+    A result is returned whole or refused whole: it is never cut.  The refusal
+    names the size, the declared limit and how to narrow (a query: WHERE,
+    selected columns, a range).
+    """
+    max_bytes = _declared_limit("FLEX_RESULT_MAX_BYTES", int)
+    if max_bytes is None or not isinstance(result, str):
+        return None
+    if len(result) * 4 <= max_bytes:
+        return None  # cannot exceed: at most 4 bytes per character
+    size = len(result) if len(result) > max_bytes else len(result.encode("utf-8"))
+    if size <= max_bytes:
+        return None
+    return json.dumps({
+        "error": "result too large",
+        "result_bytes": size,
+        "limit_bytes": max_bytes,
+        "declared_by": "FLEX_RESULT_MAX_BYTES",
+        "hint": "Narrow the query (WHERE, selected columns, a range); "
+                "the result was refused whole, not cut.",
+    })
+
+
 def _execute_open_cell_query(
     cell: str,
     query: str,
     db: sqlite3.Connection,
     runtime_environ: dict[str, str] | None = None,
+    params: dict | None = None,
 ) -> str:
     """Execute one query against an already opened cell connection."""
-    # SQLite progress handler — abort after timeout
-    deadline = time.monotonic() + _QUERY_TIMEOUT_S
+    # Time budget: declared (FLEX_QUERY_TIMEOUT_S, default in flex/limits.py).
+    timeout_s = _QUERY_TIMEOUT_S
+    if timeout_s is not None:
+        deadline = time.monotonic() + timeout_s
 
-    def _check_timeout():
-        if time.monotonic() > deadline:
-            return 1  # non-zero = abort
-        return 0
+        def _check_timeout():
+            if time.monotonic() > deadline:
+                return 1  # non-zero = abort
+            return 0
 
-    db.set_progress_handler(_check_timeout, 1000)  # check every 1K opcodes
+        db.set_progress_handler(_check_timeout, 1000)  # check every 1K opcodes
+    else:
+        db.set_progress_handler(None, 0)
 
     start = time.monotonic()
     try:
         result = execute_query(
-            db, query, cell=cell, runtime_environ=runtime_environ
+            db, query, cell=cell, runtime_environ=runtime_environ,
+            params=params,
         )
         elapsed_ms = (time.monotonic() - start) * 1000
+        refusal = _refuse_oversized_result(result)
+        if refusal is not None:
+            result = refusal
         _log_query(cell, query, result, elapsed_ms)
         return result
     except sqlite3.OperationalError as e:
-        if 'interrupt' in str(e).lower():
-            error_msg = json.dumps({"error": f"Query timed out after {_QUERY_TIMEOUT_S}s"})
+        if 'interrupt' in str(e).lower() and timeout_s is not None:
+            error_msg = json.dumps({"error": f"Query timed out after {timeout_s}s"})
         else:
             msg = str(e)
             hint = None
@@ -1321,6 +1509,7 @@ def _execute_cell_query(
     cell: str,
     query: str,
     runtime_environ: dict[str, str] | None = None,
+    params: dict | None = None,
 ) -> str:
     """Synchronous cell query — warm vectors only for semantic execution."""
     target_opener = registry_query_target_opener(cell)
@@ -1335,7 +1524,8 @@ def _execute_cell_query(
                 available_cells=tuple(sorted(_known_cells)),
             ) as db:
                 return _execute_open_cell_query(
-                    cell, query, db, runtime_environ=runtime_environ
+                    cell, query, db, runtime_environ=runtime_environ,
+                    params=params,
                 )
         except (OSError, RuntimeError, sqlite3.DatabaseError) as exc:
             result = json.dumps({"error": str(exc)})
@@ -1357,7 +1547,8 @@ def _execute_cell_query(
             return _unknown_cell_result(cell)
         if not _query_needs_vectors(db, query, cell=cell):
             return _execute_open_cell_query(
-                cell, query, db, runtime_environ=runtime_environ
+                cell, query, db, runtime_environ=runtime_environ,
+                params=params,
             )
 
     # Semantic queries pay the cold-cache cost for their selected cell only.
@@ -1365,7 +1556,8 @@ def _execute_cell_query(
         if db is None:
             return _unknown_cell_result(cell)
         return _execute_open_cell_query(
-            cell, query, db, runtime_environ=runtime_environ
+            cell, query, db, runtime_environ=runtime_environ,
+            params=params,
         )
 
 
@@ -1438,9 +1630,14 @@ async def handle_call_tool(
         return [types.TextContent(type="text", text=json.dumps({"error": "Missing required argument: query"}))]
 
     query = arguments["query"]
-    if len(query) > 1_000_000:
-        return [types.TextContent(type="text", text=json.dumps({"error": "Query too large (max 1MB)"}))]
-    cell = arguments.get("cell", "claude_code")
+    max_query_bytes = _declared_limit("FLEX_MAX_QUERY_BYTES", int)
+    if max_query_bytes is not None and len(query.encode("utf-8")) > max_query_bytes:
+        return [types.TextContent(type="text", text=json.dumps({
+            "error": "Query too large",
+            "limit_bytes": max_query_bytes,
+            "declared_by": "FLEX_MAX_QUERY_BYTES",
+        }))]
+    cell = arguments.get("cell", DEFAULT_CELL)
     try:
         request_meta = server.request_context.meta
         runtime_environ = environment_from_request_metadata(
@@ -1449,13 +1646,14 @@ async def handle_call_tool(
     except LookupError:
         runtime_environ = {}
 
-    # Merge external params dict into preset query string.
-    # execute_preset parses "key=value" tokens from the query string — serializing
-    # params here avoids threading a dict through the entire call stack.
+    # Named parameters travel as a typed dict, never re-serialised as text:
+    # an integer stays an integer and a string stays a string, whatever it
+    # looks like.  Preset queries read them by name; plain SQL binds them.
     params_arg = arguments.get("params") or {}
-    if params_arg and query.lstrip('!').startswith('@'):
-        param_str = ' '.join(f'{k}={v}' for k, v in params_arg.items())
-        query = f'{query} {param_str}'
+    if not isinstance(params_arg, dict):
+        return [types.TextContent(type="text", text=json.dumps({
+            "error": "params must be an object of named values",
+        }))]
 
     # ``!`` continues the immutable result snapshot created by the same
     # unprefixed query.  It never executes the SQL a second time.
@@ -1479,26 +1677,41 @@ async def handle_call_tool(
             type="text", text=_window_response(payload, continuation=True)
         )]
 
-    if _QUERY_SEMAPHORE.locked():
+    semaphore = _QUERY_SEMAPHORE
+    if semaphore is not None and semaphore.locked():
         return [types.TextContent(type="text", text=json.dumps({
             "error": "Flex query concurrency limit reached",
             "limit": _QUERY_CONCURRENCY,
+            "declared_by": "FLEX_QUERY_CONCURRENCY",
             "hint": "Retry shortly; MCP handshakes and health checks remain available.",
         }))]
 
     loop = asyncio.get_running_loop()
-    await _QUERY_SEMAPHORE.acquire()
+    if semaphore is not None:
+        await semaphore.acquire()
     try:
-        result = await loop.run_in_executor(
-            None, partial(_execute_cell_query, cell, query, runtime_environ)
+        outcome = await loop.run_in_executor(
+            None,
+            partial(
+                _execute_with_notices, cell, query, runtime_environ,
+                params_arg or None,
+            ),
         )
     finally:
-        _QUERY_SEMAPHORE.release()
+        if semaphore is not None:
+            semaphore.release()
+    result, notices = outcome
 
     # Token estimate header + gate
     row_count, est_tokens, header = _token_header(result)
+    if notices:
+        header = header[:-1] + " — " + "; ".join(notices) + "]"
 
-    if not ungated and est_tokens > _GATE_TOKEN_LIMIT:
+    if (
+        _GATE_TOKEN_LIMIT is not None
+        and not ungated
+        and est_tokens > _GATE_TOKEN_LIMIT
+    ):
         payload = _RESULT_WINDOWS.start(
             owner=owner,
             cell=cell,
@@ -1514,22 +1727,35 @@ async def handle_call_tool(
     # the same caller/cell/query address.
     _RESULT_WINDOWS.discard(owner, cell, query)
 
-    # Orientation is expected to remain small and complete.  If a malformed
-    # contract exceeds the absolute safety ceiling, return valid JSON rather
-    # than slicing through the serialized result.
-    if ungated and est_tokens > _GATE_FORCE_LIMIT:
+    # Only a declared force limit can refuse an orientation, and then with
+    # valid JSON rather than a slice through the serialized result.
+    if (
+        ungated
+        and _GATE_FORCE_LIMIT is not None
+        and est_tokens > _GATE_FORCE_LIMIT
+    ):
         error = {
             "status": "result_too_large",
             "row_count": row_count,
             "estimated_tokens": est_tokens,
             "limit_tokens": _GATE_FORCE_LIMIT,
-            "hint": "The orientation contract must be made smaller.",
+            "declared_by": "FLEX_GATE_FORCE_TOKEN_LIMIT",
         }
         return [types.TextContent(
             type="text", text=f"{header}\n{json.dumps(error, indent=2)}"
         )]
 
     return [types.TextContent(type="text", text=f"{header}\n{result}")]
+
+
+def _execute_with_notices(cell, query, runtime_environ, params):
+    """Executor entry: run the query and collect notices on the same thread."""
+    _take_vector_notices()
+    if params:
+        result = _execute_cell_query(cell, query, runtime_environ, params)
+    else:
+        result = _execute_cell_query(cell, query, runtime_environ)
+    return result, _take_vector_notices()
 
 
 # ============================================================

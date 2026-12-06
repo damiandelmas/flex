@@ -21,6 +21,19 @@ CREATE TABLE IF NOT EXISTS _enrich_observations (
     cwd TEXT,
     message_type TEXT
 );
+CREATE TABLE IF NOT EXISTS _enrich_observation_files (
+    chunk_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    session_id TEXT,
+    timestamp INTEGER,
+    target_file TEXT,
+    normalized_path TEXT,
+    path_basename TEXT,
+    operation_type TEXT,
+    PRIMARY KEY (chunk_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_observation_files_path
+    ON _enrich_observation_files(normalized_path);
 CREATE INDEX IF NOT EXISTS idx_observations_session_position
     ON _enrich_observations(session_id, position DESC);
 CREATE INDEX IF NOT EXISTS idx_observations_path
@@ -108,7 +121,32 @@ def upsert_observation(conn: sqlite3.Connection, chunk_id: str) -> bool:
         (chunk_id, session_id, position, timestamp, tool_name, target_file,
          normalized, basename, file_uuid, operation, cwd, message_type),
     )
+    _upsert_file_observations(conn, chunk_id, session_id, timestamp, cwd)
     return True
+
+
+def _upsert_file_observations(conn, chunk_id, session_id, timestamp, cwd) -> None:
+    """One row per file a call touches (a multi-file patch names several).
+
+    Fed by _edges_tool_op_files; a patch, whether an apply_patch call or one
+    carried through the shell, is a mutation of each file it names.
+    """
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='_edges_tool_op_files'"
+                    ).fetchone() is None:
+        return
+    rows = conn.execute(
+        "SELECT position, file_path FROM _edges_tool_op_files WHERE chunk_id=? "
+        "ORDER BY position", (chunk_id,)).fetchall()
+    conn.execute("DELETE FROM _enrich_observation_files WHERE chunk_id=?", (chunk_id,))
+    for ordinal, file_path in rows:
+        normalized, basename = _normalize_path(file_path, cwd)
+        conn.execute(
+            "INSERT INTO _enrich_observation_files VALUES (?,?,?,?,?,?,?,'mutation')",
+            (chunk_id, ordinal, session_id, timestamp, file_path, normalized, basename))
+    if rows:
+        conn.execute(
+            "UPDATE _enrich_observations SET operation_type='mutation' WHERE chunk_id=?",
+            (chunk_id,))
 
 
 def rebuild_observations(conn: sqlite3.Connection) -> int:

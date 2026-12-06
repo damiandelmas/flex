@@ -65,6 +65,7 @@ from flex.modules.claude_code.compile.worker import (
     _batch_embed_chunks,
     _ingest_file_body,
     _store_content_raw,
+    record_ingest_debt,
     ensure_source_exists,
     insert_chunk_atom,
     update_source_stats,
@@ -291,7 +292,7 @@ def _web_search_text(payload: dict) -> str:
     if isinstance(action, dict):
         query = action.get("query")
         if not query and isinstance(action.get("queries"), list):
-            query = "; ".join(str(q) for q in action["queries"][:3])
+            query = "; ".join(str(q) for q in action["queries"])
     return f"WebSearch: {query}" if query else "WebSearch"
 
 
@@ -553,7 +554,7 @@ def _image_generation_text(payload: dict) -> str:
     prompt = None
     if isinstance(payload, dict):
         prompt = payload.get("prompt") or payload.get("revised_prompt")
-    return f"image_generation: {str(prompt)[:300]}" if prompt else "image_generation"
+    return f"image_generation: {str(prompt)}" if prompt else "image_generation"
 
 
 # ── Per-session transpile ───────────────────────────────────────────────────
@@ -595,6 +596,7 @@ def _sync_session_jsonl(
     # and per-line turn_id mapping (sticky: lines belong to the most recent
     # turn_context they follow until the next one).
     lines: list[dict] = []
+    line_texts: list[str] = []              # the native text of each parsed line, same order
     session_id: Optional[str] = state.get("session_id") or None
     cwd: Optional[str] = state.get("cwd") or None
     git_branch: Optional[str] = state.get("git_branch") or None
@@ -637,6 +639,7 @@ def _sync_session_jsonl(
             except json.JSONDecodeError:
                 continue
             lines.append(d)
+            line_texts.append(raw)
 
             t = d.get("type", "")
             p = d.get("payload") or {}
@@ -726,6 +729,7 @@ def _sync_session_jsonl(
     spawn_agent_args:   list[dict] = []       # parallel: arguments dict for each spawn
     first_chunk_id: Optional[str] = None      # for fork edge attachment
     codex_turn_items: list[tuple] = []        # per tool_call: (chunk_id, turn_payload)
+    file_edge_items: list[tuple] = []         # (chunk_id, position, path): every file a call touches
     codex_spawn_items: list[tuple] = []       # (chunk_id, agent_type, fork_context, message_preview)
 
     # Track call_id → emitted chunk metadata across response_items in this session
@@ -764,7 +768,9 @@ def _sync_session_jsonl(
         if not isinstance(p, dict):
             continue
 
-        ts_int = _iso_to_epoch(d.get("timestamp")) or start_ts or int(time.time())
+        # A record without a timestamp keeps a null one; filling in the
+        # current time would state a moment the source never gave.
+        ts_int = _iso_to_epoch(d.get("timestamp")) or start_ts or None
         chunk_id = f"{session_id}_{chunk_number}"
         line_turn_id = line_to_turn.get(chunk_number)
         line_tc = turn_contexts.get(line_turn_id) if line_turn_id else None
@@ -772,11 +778,11 @@ def _sync_session_jsonl(
 
         if t == "compacted":
             raw = _compact_json(p)
-            content = p.get("message") or raw[:1500]
+            content = p.get("message") or raw
             tool_content_items.append((chunk_id, raw, "_compacted", ts_int))
             new_chunks.append(_chunk_dict(
                 chunk_id, session_id, chunk_number, "assistant",
-                str(content)[:1500], ts_int, "assistant", effective_cwd, git_branch,
+                str(content), ts_int, "assistant", effective_cwd, git_branch,
             ))
             if line_tc:
                 codex_turn_items.append((chunk_id, line_tc))
@@ -906,12 +912,14 @@ def _sync_session_jsonl(
             # codex-specific queries (`WHERE content_type='exec_command'`)
             # remain possible even after canonical mapping.
             raw_args = json.dumps(arguments, ensure_ascii=False)
-            if len(raw_args) > 10:
-                tool_content_items.append((chunk_id, raw_args, raw_name, ts_int))
-            elif raw_input_str and len(raw_input_str) > 10:
-                # apply_patch v4 text (and other custom_tool_call inputs) live
-                # in `input` rather than `arguments` — preserve as content.
-                tool_content_items.append((chunk_id, raw_input_str, raw_name, ts_int))
+            # The call's own text is stored as the source wrote it; only a
+            # call whose arguments arrived as an object is serialised here.
+            # No length gate: a short or empty argument set is evidence too.
+            tool_content_items.append((
+                chunk_id,
+                raw_input_str if raw_input_str is not None else raw_args,
+                raw_name, ts_int,
+            ))
 
             for path, body in _extract_bodies(raw_name, call_id, patch_ends, raw_input_str):
                 fb_items.append((chunk_id, path, body, ts_int))
@@ -920,6 +928,14 @@ def _sync_session_jsonl(
             text_content = canonical
             if tfile:
                 text_content += f" {tfile}"
+            # A patch carried through the shell (apply_patch heredoc inside
+            # exec_command, or inside an exec script) is a mutation of every
+            # file it names, recorded per file like an apply_patch call.
+            _carried = (arguments.get("cmd") if raw_name == "exec_command"
+                        else raw_input_str if raw_name == "exec" else None)
+            if isinstance(_carried, str) and "*** Begin Patch" in _carried:
+                for position, file_path in enumerate(_parse_v4_patch_paths(_carried)):
+                    file_edge_items.append((chunk_id, position, file_path, "exec_patch"))
             if raw_name == "exec_command":
                 cmd = arguments.get("cmd")
                 if cmd:
@@ -939,21 +955,23 @@ def _sync_session_jsonl(
             elif raw_name == "write_stdin":
                 ch = arguments.get("chars")
                 if ch:
-                    text_content = f"write_stdin: {ch[:200]}"
+                    text_content = f"write_stdin: {ch}"
             elif raw_name == "spawn_agent":
                 at = arguments.get("agent_type", "")
                 msg = arguments.get("message", "")
-                text_content = f"spawn_agent[{at}]: {msg[:300]}".strip()
+                text_content = f"spawn_agent[{at}]: {msg}".strip()
             elif raw_name == "update_plan":
                 steps = arguments.get("plan") or []
                 if isinstance(steps, list):
                     pieces = []
-                    for s in steps[:6]:
+                    for s in steps:
                         if isinstance(s, dict):
                             pieces.append(f"[{s.get('status','?')}] {s.get('step','')}")
                     text_content = "TodoWrite: " + "; ".join(pieces)
             elif raw_name == "apply_patch":
                 files = _patch_files(call_id, patch_ends, raw_input_str)
+                for position, (file_path, _body) in enumerate(files):
+                    file_edge_items.append((chunk_id, position, file_path, "patch"))
                 if files:
                     paths = [p for p, _ in files]
                     text_content = f"Edit: {paths[0]}"
@@ -988,11 +1006,10 @@ def _sync_session_jsonl(
             call_id = p.get("call_id") or ""
             parent_chunk = call_to_chunk.get(call_id, chunk_id)
             raw = _compact_json(p.get("tools") or p)
-            if len(raw) > 10:
-                tool_content_items.append((parent_chunk, raw, "tool_search", ts_int))
+            tool_content_items.append((parent_chunk, raw, "tool_search", ts_int))
             new_chunks.append(_chunk_dict(
                 chunk_id, session_id, chunk_number, "tool_call",
-                raw[:1500], ts_int, "tool", effective_cwd, git_branch,
+                raw, ts_int, "tool", effective_cwd, git_branch,
             ))
             if line_tc:
                 codex_turn_items.append((chunk_id, line_tc))
@@ -1045,14 +1062,16 @@ def _sync_session_jsonl(
             raw_for_output = call_to_raw.get(call_id, canonical)
             parent_chunk = call_to_chunk.get(call_id, chunk_id)
 
-            if output_text and len(output_text) > 10:
-                tool_content_items.append((parent_chunk, output_text, raw_for_output, ts_int))
+            # Stored whole and as the source gave it: a string output verbatim,
+            # any other value (object, list) as its own JSON, not the one
+            # field _flatten_output happens to pick. An empty output is stored
+            # too (output is None only when the key is absent).
+            if output is not None:
+                raw_output = output if isinstance(output, str) else _compact_json(output)
+                tool_content_items.append((parent_chunk, raw_output, raw_for_output, ts_int))
 
-            if not output_text:
-                continue
-
-            # Display content: truncated; full body lives in _raw_content
-            display = output_text[:1500]
+            # Searchable text of the result: whole, never clipped.
+            display = output_text
             new_chunks.append(_chunk_dict(
                 chunk_id, session_id, chunk_number, "tool_call",
                 display, ts_int, "tool", effective_cwd, git_branch,
@@ -1061,7 +1080,7 @@ def _sync_session_jsonl(
             # Read-like result: route through file body sub-chunking
             if canonical == "Read":
                 tfile = call_to_target.get(call_id)
-                if tfile and len(output_text) > 50:
+                if tfile and output_text:
                     fb_items.append((parent_chunk, tfile, output_text, ts_int))
             if parser_state is not None and call_id:
                 persisted_calls.pop(call_id, None)
@@ -1069,10 +1088,10 @@ def _sync_session_jsonl(
         elif ptype in ("compaction", "ghost_snapshot"):
             raw = _compact_json(p)
             tool_content_items.append((chunk_id, raw, f"_{ptype}", ts_int))
-            content = p.get("message") or p.get("summary") or raw[:1500]
+            content = p.get("message") or p.get("summary") or raw
             new_chunks.append(_chunk_dict(
                 chunk_id, session_id, chunk_number, "assistant",
-                str(content)[:1500], ts_int, "assistant", effective_cwd, git_branch,
+                str(content), ts_int, "assistant", effective_cwd, git_branch,
             ))
             if line_tc:
                 codex_turn_items.append((chunk_id, line_tc))
@@ -1084,7 +1103,7 @@ def _sync_session_jsonl(
             tool_content_items.append((chunk_id, raw, f"_{ptype}", ts_int))
             new_chunks.append(_chunk_dict(
                 chunk_id, session_id, chunk_number, "assistant",
-                raw[:1500], ts_int, "assistant", effective_cwd, git_branch,
+                raw, ts_int, "assistant", effective_cwd, git_branch,
             ))
             if line_tc:
                 codex_turn_items.append((chunk_id, line_tc))
@@ -1100,6 +1119,29 @@ def _sync_session_jsonl(
                     first_chunk_id = chunk["id"]
         except Exception as e:
             print(f"[codex] chunk insert error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.chunk", chunk.get("id"), e)
+
+    # Native records that produced no chunk (session_meta, turn_context,
+    # event_msg of every kind, developer messages, empty items) are kept as
+    # the source wrote them, so nothing the rollout said is lost at load.
+    _chunked = {c["chunk_number"] for c in new_chunks}
+    for number, (record, text) in enumerate(zip(lines, line_texts), start=1 + line_number_base):
+        if read_offset == 0 and number <= last_num:
+            continue
+        if number in _chunked:
+            continue
+        payload = record.get("payload") if isinstance(record, dict) else None
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO _raw_records "
+                "(source_id, record_number, record_type, payload_type, content) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (session_id, number, record.get("type") if isinstance(record, dict) else None,
+                 payload.get("type") if isinstance(payload, dict) else None, text),
+            )
+        except Exception as e:
+            print(f"[codex] native record insert error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.raw_record", number, e)
 
     # insert_chunk_atom is deliberately Claude Code-canonical and hardcodes the
     # edge source type; normalize the Codex provenance after reuse.
@@ -1122,23 +1164,15 @@ def _sync_session_jsonl(
         chunk_id_v, tn, tf, cwd_v, gb, _old_ok = tool_ops_items[idx]
         tool_ops_items[idx] = (chunk_id_v, tn, tf, cwd_v, gb, ok)
 
-        # Store only event metadata (exit_code, duration, command, status).
-        # Actual stdout is already captured via function_call_output.output —
-        # storing it again here duplicates content and balloons the cell.
-        # CC follows the same convention: shell stdout lives in tool_result
-        # text, not in a separate telemetry record.
+        # Store the whole exec_command_end event as the source wrote it,
+        # stdout and stderr included. The model-facing function_call_output
+        # can be shorter than what the process printed.
         try:
-            payload = {
-                "exit_code": exit_code,
-                "duration":  ev.get("duration"),
-                "command":   ev.get("command"),
-                "status":    ev.get("status"),
-            }
             tool_content_items.append((
                 chunk_id_v,
-                json.dumps(payload, ensure_ascii=False),
+                _compact_json(ev),
                 "exec_command_end",
-                ts_int if ts_int else (start_ts or int(time.time())),
+                ts_int if ts_int else start_ts,
             ))
         except Exception:
             pass
@@ -1158,13 +1192,9 @@ def _sync_session_jsonl(
                 "UPDATE _edges_tool_ops SET success=? WHERE chunk_id=?",
                 (exit_code == 0, parent_chunk),
             )
-            payload = {
-                "exit_code": exit_code, "duration": ev.get("duration"),
-                "command": ev.get("command"), "status": ev.get("status"),
-            }
             _store_content_raw(
-                conn, parent_chunk, json.dumps(payload, ensure_ascii=False),
-                "exec_command_end", start_ts or int(time.time()),
+                conn, parent_chunk, _compact_json(ev),
+                "exec_command_end", start_ts,
             )
         except Exception as e:
             print(f"[codex] deferred exec completion error: {e}", file=sys.stderr)
@@ -1190,6 +1220,18 @@ def _sync_session_jsonl(
                 )
         except Exception as e:
             print(f"[codex] tool_ops insert error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.tool_op", chunk_id, e)
+
+    for chunk_id, position, file_path, origin in file_edge_items:
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO _edges_tool_op_files "
+                "(chunk_id, position, file_path, origin) VALUES (?, ?, ?, ?)",
+                (chunk_id, position, file_path, origin),
+            )
+        except Exception as e:
+            print(f"[codex] tool op file insert error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.tool_op_file", chunk_id, e)
 
     for chunk_id, op in soft_ops_items:
         try:
@@ -1201,18 +1243,21 @@ def _sync_session_jsonl(
             )
         except Exception as e:
             print(f"[codex] soft_ops insert error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.soft_op", chunk_id, e)
 
     for cid, raw, tname, ts in tool_content_items:
         try:
             _store_content_raw(conn, cid, raw, tname, ts)
         except Exception as e:
             print(f"[codex] content store error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.content", cid, e)
 
     for parent_id, tfile, body, ts in fb_items:
         try:
             _ingest_file_body(conn, parent_id, tfile, body, session_id, ts)
         except Exception as e:
             print(f"[codex] file body ingest error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.file_body", parent_id, e)
 
     # ── Bug #3: delegation edges from state_5.thread_spawn_edges ──────────
     # Use codex args.agent_type ('explorer', 'worker', 'default') as agent_type
@@ -1253,7 +1298,7 @@ def _sync_session_jsonl(
                     fork_ctx_int = 1 if fork_ctx else 0
                 else:
                     fork_ctx_int = None
-                msg_preview = (spawn_args.get("message") or "")[:500]
+                msg_preview = spawn_args.get("message") or ""
                 codex_spawn_items.append((parent_chunk, agent_type_val, fork_ctx_int, msg_preview))
 
     # ── Bug #4: fork lineage from session_meta.forked_from_id ─────────────
@@ -1331,8 +1376,10 @@ def _sync_session_jsonl(
             print(f"[codex] memory insert error: {e}", file=sys.stderr)
 
     # Codex batch-runner lineage (state_5.agent_job_items)
-    job = job_items.get(session_id)
-    if job:
+    jobs = job_items.get(session_id) or []
+    if isinstance(jobs, dict):          # callers that still pass one item
+        jobs = [jobs]
+    for job in jobs:
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO _types_codex_job "
@@ -1344,13 +1391,14 @@ def _sync_session_jsonl(
                     job.get("job_id"),
                     job.get("job_name"),
                     job.get("job_instruction"),
-                    job.get("item_id"),
+                    job.get("item_id") or "",
                     job.get("row_index"),
                     job.get("row_json"),
                 ),
             )
         except Exception as e:
             print(f"[codex] job insert error: {e}", file=sys.stderr)
+            record_ingest_debt(conn, session_id, "codex.job_item", job.get("item_id"), e)
 
     if source_meta:
         try:
@@ -1393,11 +1441,8 @@ def _sync_session_jsonl(
         except Exception as e:
             print(f"[codex] observation upsert error for {chunk_id}: {e}", file=sys.stderr)
 
-    if inserted == 0 and last_num == 0 and not forked_from_id:
-        conn.execute(
-            "DELETE FROM _raw_sources WHERE source_id = ? AND message_count = 0",
-            (session_id,),
-        )
+    # An empty session keeps its source row: it records that the rollout
+    # existed and what it carried (README: stubs explain provenance).
 
     if parser_state is not None:
         state.update({
@@ -1518,12 +1563,13 @@ def _load_session_memories(state_db: Path) -> dict[str, dict]:
 def _load_job_items(state_db: Path) -> dict[str, dict]:
     """Read state_5.agent_job_items joined to agent_jobs.
 
-    Returns {assigned_thread_id: {job_id, job_name, job_instruction, item_id,
-    row_index, row_json}} for sessions that originated as batch-runner items.
+    Returns {assigned_thread_id: [{job_id, job_name, job_instruction, item_id,
+    row_index, row_json}, ...]} for sessions that originated as batch-runner
+    items: every item a thread was assigned, in the state db's own order.
     """
     if not state_db.exists():
         return {}
-    out: dict[str, dict] = {}
+    out: dict[str, list] = {}
     try:
         uri = f"file:{state_db}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=10.0)
@@ -1538,14 +1584,14 @@ def _load_job_items(state_db: Path) -> dict[str, dict]:
                 tid = row[0]
                 if not tid:
                     continue
-                out[str(tid)] = {
+                out.setdefault(str(tid), []).append({
                     "job_id":          row[1],
                     "job_name":        row[2],
                     "job_instruction": row[3],
                     "item_id":         row[4],
                     "row_index":       row[5],
                     "row_json":        row[6],
-                }
+                })
         finally:
             conn.close()
     except sqlite3.Error:
@@ -1590,13 +1636,33 @@ CODEX_OPTIONAL_TABLES_DDL: tuple[str, ...] = (
     """,
     """
     CREATE TABLE IF NOT EXISTS _types_codex_job (
-        source_id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
         job_id TEXT,
         job_name TEXT,
         job_instruction TEXT,
-        item_id TEXT,
+        item_id TEXT NOT NULL DEFAULT '',
         row_index INTEGER,
-        row_json TEXT
+        row_json TEXT,
+        PRIMARY KEY (source_id, item_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS _raw_records (
+        source_id TEXT NOT NULL,
+        record_number INTEGER NOT NULL,
+        record_type TEXT,
+        payload_type TEXT,
+        content TEXT NOT NULL,
+        PRIMARY KEY (source_id, record_number)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS _edges_tool_op_files (
+        chunk_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        file_path TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'patch',
+        PRIMARY KEY (chunk_id, position)
     )
     """,
     """
@@ -1642,6 +1708,28 @@ AND instr(rc.content, 'tools.exec_command') > 0
 """
 
 
+def _migrate_codex_job_key(conn: sqlite3.Connection) -> None:
+    """Widen _types_codex_job's key from source_id to (source_id, item_id).
+
+    A thread can be assigned several batch items; the old single-column key
+    kept one of them. Existing rows are copied across unchanged.
+    """
+    info = conn.execute("PRAGMA table_info(_types_codex_job)").fetchall()
+    if not info or sum(1 for row in info if row[5]) > 1:
+        return
+    conn.execute("ALTER TABLE _types_codex_job RENAME TO _types_codex_job_old")
+    conn.execute(CODEX_OPTIONAL_TABLES_DDL[[
+        i for i, d in enumerate(CODEX_OPTIONAL_TABLES_DDL)
+        if "_types_codex_job" in d][0]])
+    conn.execute(
+        "INSERT OR IGNORE INTO _types_codex_job "
+        "(source_id, job_id, job_name, job_instruction, item_id, row_index, row_json) "
+        "SELECT source_id, job_id, job_name, job_instruction, COALESCE(item_id, ''), "
+        "row_index, row_json FROM _types_codex_job_old"
+    )
+    conn.execute("DROP TABLE _types_codex_job_old")
+
+
 def ensure_codex_tables(conn: sqlite3.Connection) -> None:
     """Create codex-specific optional tables. Idempotent. Called from install."""
     for ddl in CODEX_OPTIONAL_TABLES_DDL:
@@ -1649,6 +1737,7 @@ def ensure_codex_tables(conn: sqlite3.Connection) -> None:
     # Existing cells predate append receipts.  Keep their rows deliberately
     # incomplete so the first post-migration sync takes the authoritative full
     # path and only subsequent stable appends may use the fast path.
+    _migrate_codex_job_key(conn)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(_codex_source_state)")}
     for name, declaration in (
         ("committed_offset", "INTEGER"),

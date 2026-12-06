@@ -188,6 +188,30 @@ def _validate_modulation_tokens(token_str, known_names):
     return None
 
 
+def _remove_orphaned_partials(folder: Path) -> None:
+    """Remove partial artifacts whose builder is gone.
+
+    A build names its partial files `<artifact>.<pid>.<uuid>.tmp`. A process that
+    was killed cannot clean up after itself, so the next build in the folder does.
+    """
+    for partial in folder.glob("*.tmp"):
+        parts = partial.name.split(".")
+        if len(parts) < 4 or not parts[-3].isdigit():
+            continue
+        pid = int(parts[-3])
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+        except OSError:
+            pass  # the process exists but belongs to someone else: leave its file
+
+
 def _coerce_timestamp(value) -> Optional[float]:
     """Best-effort timestamp coercion for mixed-format legacy cells."""
     if value is None:
@@ -217,7 +241,10 @@ def _coerce_timestamp(value) -> Optional[float]:
         except ValueError:
             continue
 
-    print(f"VectorCache: skipping non-epoch timestamp {text!r}", file=sys.stderr)
+    # Unparseable: the row keeps an unknown (NaN) timestamp.  It is never
+    # turned into 0.0 (1970), and temporal decay reports how many rows it
+    # could not date.
+    print(f"VectorCache: non-epoch timestamp {text!r} kept as unknown", file=sys.stderr)
     return None
 
 
@@ -250,12 +277,63 @@ class VectorCache:
         # serve_dim < stored width, permanently defeating incremental append.
         self._stored_dim: int = 0
         # Column arrays for landscape modulation (N,), aligned with self.ids
-        self.timestamps: Optional[np.ndarray] = None    # (N,) float64, epoch seconds
+        # (N,) float64, epoch seconds; NaN = no usable timestamp (NULL or
+        # unparseable).  Artifacts written before NaN was used hold 0.0 for the
+        # same case, and scoring reads both as unknown.
+        self.timestamps: Optional[np.ndarray] = None
+        # (N,) int64 rowids in ascending order, aligned with self.ids, and
+        # (N,) int32 text lengths of the same rows (-1 = not known yet). The
+        # lengths let a mask on text length be answered from memory instead of
+        # reading message bodies from the database.
+        self.rowids: Optional[np.ndarray] = None
+        self.content_lengths: Optional[np.ndarray] = None
+        self._lengths_file: Optional[Path] = None
+        # Embedded rows left out of the matrix because their stored vector has
+        # another width than the column's dominant one (mixed-model rows).
+        self.excluded_other_width: int = 0
         # Incremental-append cursor state (see append_from_db)
         self.max_rowid: int = 0          # highest rowid seen among loaded embedded rows
         self.embedded_count: int = 0     # rows in the matrix (post dim-filter)
         self.source_generation: int | None = None
         self.source_mtime_ns: int | None = None
+        # Window overlay: one row per window of every chunk that has more than
+        # one (flex/compile/windows.py). window_owner[i] is the row of
+        # window_matrix[i]'s chunk in self.ids. A chunk with no windows is
+        # scored by its own vector.
+        self.window_matrix: Optional[np.ndarray] = None
+        self.window_owner: Optional[np.ndarray] = None
+
+    def _load_windows(self, db, table: str) -> None:
+        """Load every window vector of the chunks in this cache."""
+        self.window_matrix = None
+        self.window_owner = None
+        if table != '_raw_chunks' or not self.ids or not self._stored_dim:
+            return
+        try:
+            from flex.compile.windows import WINDOW_TABLE, has_window_table
+            if not has_window_table(db):
+                return
+            rows = db.execute(
+                f"SELECT chunk_id, embedding FROM {WINDOW_TABLE} "
+                "WHERE length(embedding) = ?", (self._stored_dim * 4,),
+            ).fetchall()
+        except Exception as e:
+            print(f"VectorCache: window load failed: {e}", file=sys.stderr)
+            return
+        owners, vecs = [], []
+        for chunk_id, blob in rows:
+            idx = self._id_to_idx.get(chunk_id)
+            if idx is None:
+                continue
+            owners.append(idx)
+            vecs.append(np.frombuffer(blob, dtype=np.float32)[:self.dims])
+        if not vecs:
+            return
+        block = np.vstack(vecs).astype(np.float32)
+        norms = np.linalg.norm(block, axis=1, keepdims=True)
+        norms[norms == 0] = 1
+        self.window_matrix = block / norms
+        self.window_owner = np.array(owners, dtype=np.int64)
 
     def load_from_db(self, db, table: str, embedding_col: str = 'embedding',
                      id_col: str = 'id', serve_dim: int | None = None) -> 'VectorCache':
@@ -274,13 +352,18 @@ class VectorCache:
         guard. No-op when serve_dim >= stored width."""
         start = time.time()
 
-        shape = db.execute(
-            f"SELECT length([{embedding_col}]) AS nbytes, COUNT(*) AS n, "
-            f"MAX(rowid) AS max_rowid FROM [{table}] "
-            f"WHERE [{embedding_col}] IS NOT NULL "
-            f"GROUP BY length([{embedding_col}]) "
-            "ORDER BY n DESC, nbytes DESC LIMIT 1"
-        ).fetchone()
+        # The widths are gathered into a two-integer relation before grouping.
+        # Grouped directly on length(embedding), SQLite's sorter carries every
+        # embedding BLOB it groups: about 3 KB a row, gigabytes for a large cell,
+        # read in full and held in memory for the length of the scan.
+        shapes = db.execute(
+            f"WITH widths AS MATERIALIZED ("
+            f"SELECT length([{embedding_col}]) AS nbytes, rowid AS rid FROM [{table}] "
+            f"WHERE [{embedding_col}] IS NOT NULL) "
+            "SELECT nbytes, COUNT(*) AS n, MAX(rid) AS max_rowid FROM widths "
+            "GROUP BY nbytes ORDER BY n DESC, nbytes DESC"
+        ).fetchall()
+        shape = shapes[0] if shapes else None
         if not shape or not shape[0] or not shape[1]:
             return self
 
@@ -292,11 +375,9 @@ class VectorCache:
             return self
         served_dim = min(int(serve_dim or dominant_dim), dominant_dim)
 
-        total_embedded = db.execute(
-            f"SELECT COUNT(*) FROM [{table}] "
-            f"WHERE [{embedding_col}] IS NOT NULL"
-        ).fetchone()[0]
+        total_embedded = sum(int(row[1]) for row in shapes)
         skipped = int(total_embedded) - count
+        self.excluded_other_width = max(0, skipped)
         if skipped:
             print(f"VectorCache: skipping {skipped} vectors with dim != {dominant_dim} "
                   "(mixed-model artifacts)",
@@ -323,6 +404,10 @@ class VectorCache:
                 'manifest': temp_base.with_suffix('.manifest.json'),
             }
         matrix_path = artifact.get('matrix') if artifact else None
+        if artifact and artifact.get('source') is not None and matrix_path is not None:
+            self._lengths_file = matrix_path.with_name(
+                matrix_path.name.replace('.matrix.npy', '.lengths.npz'))
+        rowid_blocks = []
         timestamp_path = artifact.get('timestamps') if artifact else None
         manifest_path = artifact.get('manifest') if artifact else None
         source_path = artifact.get('source') if artifact else None
@@ -384,6 +469,7 @@ class VectorCache:
             timestamp_stream = None
             if memmap_enabled and matrix_path:
                 matrix_path.parent.mkdir(parents=True, exist_ok=True)
+                _remove_orphaned_partials(matrix_path.parent)
                 matrix_tmp = matrix_path.with_name(
                     f"{matrix_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
                 )
@@ -402,7 +488,7 @@ class VectorCache:
             else:
                 target = np.empty((count, served_dim), dtype=np.float32)
                 timestamp_target = (
-                    np.zeros(count, dtype=np.float64) if has_timestamp else None
+                    np.full(count, np.nan, dtype=np.float64) if has_timestamp else None
                 )
 
             select_timestamp = ", [timestamp]" if has_timestamp else ""
@@ -414,32 +500,42 @@ class VectorCache:
                 (served_dim * 4, stored_bytes),
             )
             offset = 0
+            slice_bytes = served_dim * 4
             batch_size = max(1, int(os.environ.get('FLEX_VEC_LOAD_BATCH', '2048')))
             try:
                 while True:
                     rows = cursor.fetchmany(batch_size)
                     if not rows:
                         break
-                    block = np.empty((len(rows), served_dim), dtype=np.float32)
-                    timestamp_block = (
-                        np.zeros(len(rows), dtype=np.float64)
-                        if has_timestamp else None
-                    )
-                    for index, row in enumerate(rows):
-                        vector = np.frombuffer(row[2], dtype=np.float32)
-                        if vector.shape[0] != served_dim:
-                            raise ValueError(
-                                f"short vector slice for {table}: "
-                                f"expected {served_dim}, got {vector.shape[0]}"
-                            )
-                        block[index] = vector
-                        id_value = str(row[1])
-                        self.ids.append(id_value)
-                        self._id_bytes += sys.getsizeof(id_value)
-                        if timestamp_block is not None and row[3] is not None:
-                            ts = _coerce_timestamp(row[3])
-                            if ts is not None:
-                                timestamp_block[index] = ts
+                    # One batch at a time, in bulk: a per-row Python loop here holds
+                    # the interpreter for the whole build, and a background rebuild
+                    # then slows every query served beside it.
+                    blobs = [row[2] for row in rows]
+                    short = next((len(b) // 4 for b in blobs if len(b) != slice_bytes), None)
+                    if short is not None:
+                        raise ValueError(
+                            f"short vector slice for {table}: "
+                            f"expected {served_dim}, got {short}"
+                        )
+                    block = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(
+                        len(rows), served_dim).copy()
+                    batch_ids = [str(row[1]) for row in rows]
+                    rowid_blocks.append(np.fromiter(
+                        (row[0] for row in rows), dtype=np.int64, count=len(rows)))
+                    self.ids.extend(batch_ids)
+                    self._id_bytes += sum(map(sys.getsizeof, batch_ids))
+                    timestamp_block = None
+                    if has_timestamp:
+                        stamps = [row[3] for row in rows]
+                        if all(type(s) in (int, float) for s in stamps):
+                            timestamp_block = np.array(stamps, dtype=np.float64)
+                        else:
+                            timestamp_block = np.full(len(rows), np.nan, dtype=np.float64)
+                            for index, stamp in enumerate(stamps):
+                                if stamp is not None:
+                                    ts = _coerce_timestamp(stamp)
+                                    if ts is not None:
+                                        timestamp_block[index] = ts
                     norms = np.linalg.norm(block, axis=1, keepdims=True)
                     norms[norms == 0] = 1
                     np.divide(block, norms, out=block)
@@ -452,6 +548,25 @@ class VectorCache:
                         if timestamp_target is not None:
                             timestamp_target[offset:offset + len(rows)] = timestamp_block
                     offset += len(rows)
+                if offset != count:
+                    raise RuntimeError(
+                        f"VectorCache streamed {offset} rows for {table}; expected {count}"
+                    )
+            except BaseException:
+                # An abandoned build leaves no partial artifact behind.
+                for stream in (matrix_stream, timestamp_stream):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                for partial in (matrix_tmp, timestamp_tmp):
+                    if partial is not None:
+                        try:
+                            os.unlink(partial)
+                        except OSError:
+                            pass
+                raise
             finally:
                 if matrix_stream is not None:
                     matrix_stream.close()
@@ -501,17 +616,103 @@ class VectorCache:
                 rows = cursor.fetchmany(4096)
                 if not rows:
                     break
-                for row in rows:
-                    id_value = str(row[1])
-                    self.ids.append(id_value)
-                    self._id_bytes += sys.getsizeof(id_value)
+                batch_ids = [str(row[1]) for row in rows]
+                rowid_blocks.append(np.fromiter(
+                    (row[0] for row in rows), dtype=np.int64, count=len(rows)))
+                self.ids.extend(batch_ids)
+                self._id_bytes += sum(map(sys.getsizeof, batch_ids))
 
         self._id_to_idx = {id_: i for i, id_ in enumerate(self.ids)}
+        if rowid_blocks:
+            self.rowids = np.concatenate(rowid_blocks)
+        self._load_windows(db, table)
 
         self.loaded_at = time.time()
         elapsed = (self.loaded_at - start) * 1000
         self._load_msg = f"VectorCache: {len(self.ids)} vectors ({self.dims}d) in {elapsed:.1f}ms"
         return self
+
+    def _adopt_lengths(self, lengths: np.ndarray, rowids, values) -> None:
+        """Write `values` into `lengths` at the positions of `rowids` this cache holds."""
+        rowids = np.asarray(rowids, dtype=np.int64)
+        values = np.asarray(values, dtype=np.int32)
+        if rowids.size == 0:
+            return
+        positions = np.searchsorted(self.rowids, rowids)
+        inside = positions < len(self.rowids)
+        positions = np.where(inside, positions, 0)
+        held = inside & (self.rowids[positions] == rowids)
+        lengths[positions[held]] = values[held]
+
+    def load_content_lengths(self, db, table: str = '_raw_chunks', *,
+                             full_scan: bool = False, content_col: str = 'content',
+                             embedding_col: str = 'embedding',
+                             lookup_max: int = 20000) -> int | None:
+        """Bring this cache's text lengths up to date; return how many stay unknown.
+
+        Known lengths come from the file saved beside the artifact, keyed by
+        rowid, so they survive a rebuild and a restart. A small remainder is
+        looked up row by row. A large one needs every row's text read, which is
+        a full pass over the table: that happens only when `full_scan` is set,
+        and belongs off the query path. Returns None when the table has no
+        text column or the cache holds no rowids.
+        """
+        if self.rowids is None or len(self.rowids) != len(self.ids):
+            return None
+        columns = {str(row[1]) for row in db.execute(f"PRAGMA table_info([{table}])")}
+        if content_col not in columns:
+            return None
+        count = len(self.rowids)
+        current = self.content_lengths
+        if current is not None and len(current) == count:
+            lengths = np.array(current, dtype=np.int32)
+        else:
+            lengths = np.full(count, -1, dtype=np.int32)
+        before = int((lengths >= 0).sum())
+        saved_file = self._lengths_file
+        if saved_file is not None and saved_file.exists() and before < count:
+            try:
+                with np.load(saved_file) as saved:
+                    self._adopt_lengths(lengths, saved['rowids'], saved['lengths'])
+            except Exception as error:
+                print(f"VectorCache: saved text lengths were not read: {error}", file=sys.stderr)
+        unknown = np.flatnonzero(lengths < 0)
+        if 0 < len(unknown) <= lookup_max:
+            for start in range(0, len(unknown), 900):
+                wanted = self.rowids[unknown[start:start + 900]]
+                rows = db.execute(
+                    f"SELECT rowid, coalesce(length([{content_col}]), 0) FROM [{table}] "
+                    f"WHERE rowid IN ({','.join(str(int(r)) for r in wanted)})"
+                ).fetchall()
+                if rows:
+                    self._adopt_lengths(lengths, [r[0] for r in rows], [r[1] for r in rows])
+        elif len(unknown) and full_scan:
+            cursor = db.execute(
+                f"SELECT rowid, coalesce(length([{content_col}]), 0) FROM [{table}] "
+                f"WHERE [{embedding_col}] IS NOT NULL ORDER BY rowid"
+            )
+            while True:
+                rows = cursor.fetchmany(8192)
+                if not rows:
+                    break
+                self._adopt_lengths(lengths, [r[0] for r in rows], [r[1] for r in rows])
+        self.content_lengths = lengths
+        known = int((lengths >= 0).sum())
+        if saved_file is not None and known > before and known:
+            partial = saved_file.with_name(f"{saved_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            try:
+                saved_file.parent.mkdir(parents=True, exist_ok=True)
+                keep = lengths >= 0
+                with partial.open('wb') as handle:
+                    np.savez(handle, rowids=self.rowids[keep], lengths=lengths[keep])
+                os.replace(partial, saved_file)
+            except OSError as error:
+                print(f"VectorCache: text lengths were not saved: {error}", file=sys.stderr)
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
+        return count - known
 
     @staticmethod
     def _artifact_paths(db, table: str, serve_dim: int) -> dict[str, Path] | None:
@@ -599,15 +800,11 @@ class VectorCache:
 
         # A generation change can be an append, an in-place vector rewrite, an
         # ID change, or a timestamp change. Only rowid polling cannot tell them
-        # apart safely, so generation-aware caches rebuild from the bounded
-        # artifact stream. Legacy cells without receipts retain append probing.
+        # apart safely. The source's change log can: it names the rows touched
+        # since this cache's generation, and those rows are merged in. Legacy
+        # cells without generations retain append probing.
         if self.source_generation is not None:
-            try:
-                from flex.retrieve.vector_generation import vector_generation
-                if vector_generation(db, table) != self.source_generation:
-                    return None
-            except Exception:
-                return None
+            return self._merge_changes(db, table, embedding_col, id_col)
 
         # Disk-backed caches are rebuilt by the bounded streaming loader.  A
         # full np.concatenate would reintroduce the exact corpus-sized peak the
@@ -650,11 +847,13 @@ class VectorCache:
         new_max = self.max_rowid
         new_ids: list = []
         vecs: list = []
+        other_width = 0
         for rowid, id_, blob in rows:
             if rowid is not None and rowid > new_max:
                 new_max = rowid
             v = np.frombuffer(blob, dtype=np.float32)
             if v.shape[0] != stored_dim:
+                other_width += 1
                 continue  # mixed-model artifact, same rule as load_from_db
             if id_ in self._id_to_idx:
                 continue  # already present (e.g. re-scanned row)
@@ -674,6 +873,7 @@ class VectorCache:
         succ.source_mtime_ns = self.source_mtime_ns
         succ.loaded_at = self.loaded_at  # full-load age survives appends (rebuild floor)
         succ.max_rowid = new_max
+        succ.excluded_other_width = self.excluded_other_width + other_width
         succ.embedded_count = self.embedded_count + len(new_ids)
         succ.ids = self.ids + new_ids
         succ._id_bytes = self._id_bytes + sum(sys.getsizeof(id_) for id_ in new_ids)
@@ -695,7 +895,8 @@ class VectorCache:
 
         if self.timestamps is not None:
             succ.timestamps = np.concatenate(
-                [self.timestamps, np.zeros(len(new_ids), dtype=np.float64)])
+                [self.timestamps,
+                 np.full(len(new_ids), np.nan, dtype=np.float64)])
             if new_ids:
                 try:
                     cols = {r[1] for r in db.execute(
@@ -719,6 +920,245 @@ class VectorCache:
                           file=sys.stderr)
 
         succ._memmap_matrix(db, table)   # re-persist+mmap so appends keep the RAM win
+        succ._load_windows(db, table)
+        return succ
+
+    def _merge_changes(self, db, table: str, embedding_col: str, id_col: str):
+        """Successor cache with the rows changed since this one's generation.
+
+        Same contract as append_from_db. The result holds exactly the rows a
+        full load would hold, in the same rowid order: rows the log names are
+        dropped from this matrix and read again from the table, and the two
+        ascending runs are merged. Cost follows the number of changed rows
+        plus one sequential copy of the matrix, never the size of the table.
+        """
+        if self.rowids is None or len(self.rowids) != len(self.ids):
+            return None
+        own_snapshot = False
+        if not db.in_transaction:
+            try:
+                db.execute("BEGIN")
+                own_snapshot = True
+            except sqlite3.Error:
+                own_snapshot = False
+        try:
+            return self._merge_changes_in_snapshot(db, table, embedding_col, id_col)
+        except Exception as error:
+            print(f"VectorCache: {table} changes were not merged: {error}", file=sys.stderr)
+            return None
+        finally:
+            if own_snapshot:
+                try:
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+
+    def _merge_changes_in_snapshot(self, db, table: str, embedding_col: str, id_col: str):
+        from flex.retrieve.vector_generation import changed_rowids, vector_generation
+
+        generation = vector_generation(db, table)
+        if generation is None:
+            return None
+        if generation == self.source_generation:
+            return 0
+        logged = changed_rowids(db, table, self.source_generation)
+        if logged is None or len(logged) > max(10_000, len(self.ids) // 4):
+            return None
+        changed = np.array(logged, dtype=np.int64)
+
+        stored_dim = self._stored_dim or self.dims
+        stored_bytes = stored_dim * 4
+        slice_bytes = self.dims * 4
+        columns = {str(row[1]) for row in db.execute(f"PRAGMA table_info([{table}])")}
+        has_timestamp = 'timestamp' in columns
+        select_timestamp = ", [timestamp]" if has_timestamp else ""
+
+        fresh = []
+        for start in range(0, len(logged), 900):
+            wanted = ",".join(str(r) for r in logged[start:start + 900])
+            fresh.extend(db.execute(
+                f"SELECT rowid, [{id_col}], substr([{embedding_col}], 1, ?)"
+                f"{select_timestamp} FROM [{table}] WHERE rowid IN ({wanted}) "
+                f"AND [{embedding_col}] IS NOT NULL AND length([{embedding_col}]) = ?",
+                (slice_bytes, stored_bytes),
+            ).fetchall())
+        fresh.sort(key=lambda row: row[0])
+        if any(len(row[2]) != slice_bytes for row in fresh):
+            return None
+        fresh_rowids = np.fromiter((row[0] for row in fresh), dtype=np.int64, count=len(fresh))
+        fresh_ids = [str(row[1]) for row in fresh]
+        if fresh:
+            fresh_block = np.frombuffer(
+                b"".join(row[2] for row in fresh), dtype=np.float32,
+            ).reshape(len(fresh), self.dims).copy()
+            norms = np.linalg.norm(fresh_block, axis=1, keepdims=True)
+            norms[norms == 0] = 1
+            np.divide(fresh_block, norms, out=fresh_block)
+        else:
+            fresh_block = np.empty((0, self.dims), dtype=np.float32)
+        fresh_stamps = np.full(len(fresh), np.nan, dtype=np.float64)
+        if has_timestamp:
+            for index, row in enumerate(fresh):
+                if row[3] is not None:
+                    stamp = _coerce_timestamp(row[3])
+                    if stamp is not None:
+                        fresh_stamps[index] = stamp
+
+        # Rows this cache holds that the log names are dropped; the rest keep
+        # their order. `kept` indexes into this cache, ascending.
+        dropped = np.isin(self.rowids, changed, assume_unique=True)
+        untouched = not bool(dropped.any())
+        kept = np.flatnonzero(~dropped)
+        kept_rowids = self.rowids[kept]
+        total = len(kept) + len(fresh)
+        if total == 0:
+            return None
+        placed = np.searchsorted(kept_rowids, fresh_rowids) + np.arange(len(fresh))
+        is_fresh = np.zeros(total, dtype=bool)
+        is_fresh[placed] = True
+
+        succ = VectorCache()
+        succ.dims = self.dims
+        succ._stored_dim = self._stored_dim
+        succ.source_generation = generation
+        succ.loaded_at = self.loaded_at  # age of the last full load
+        succ.excluded_other_width = self.excluded_other_width
+        succ.embedded_count = total
+        succ._lengths_file = self._lengths_file
+
+        rowids = np.empty(total, dtype=np.int64)
+        rowids[~is_fresh] = kept_rowids
+        rowids[is_fresh] = fresh_rowids
+        succ.rowids = rowids
+        succ.max_rowid = int(rowids[-1])
+
+        if untouched and not fresh:
+            succ.ids = self.ids
+            succ._id_bytes = self._id_bytes
+            succ._id_to_idx = self._id_to_idx
+        else:
+            ids = np.empty(total, dtype=object)
+            ids[~is_fresh] = self.ids if untouched else [self.ids[i] for i in kept]
+            ids[is_fresh] = fresh_ids
+            succ.ids = ids.tolist()
+            succ._id_bytes = sum(map(sys.getsizeof, succ.ids))
+            succ._id_to_idx = {id_: i for i, id_ in enumerate(succ.ids)}
+
+        old_lengths = self.content_lengths
+        if old_lengths is not None and len(old_lengths) == len(self.ids):
+            lengths = np.full(total, -1, dtype=np.int32)
+            lengths[~is_fresh] = old_lengths[kept]
+            succ.content_lengths = lengths
+
+        old_stamps = self.timestamps
+        keep_stamps = old_stamps is not None and len(old_stamps) == len(self.ids)
+
+        def merged_blocks(batch: int = 65536):
+            """Yield (vectors, timestamps) for consecutive rows of the result."""
+            old_at = fresh_at = 0
+            for start in range(0, total, batch):
+                mask = is_fresh[start:start + batch]
+                n_fresh = int(mask.sum())
+                n_old = len(mask) - n_fresh
+                source = kept[old_at:old_at + n_old]
+                block = np.empty((len(mask), self.dims), dtype=np.float32)
+                stamps = np.full(len(mask), np.nan, dtype=np.float64)
+                if n_old:
+                    if untouched:
+                        block[~mask] = self.matrix[old_at:old_at + n_old]
+                        if keep_stamps:
+                            stamps[~mask] = old_stamps[old_at:old_at + n_old]
+                    else:
+                        block[~mask] = self.matrix[source]
+                        if keep_stamps:
+                            stamps[~mask] = old_stamps[source]
+                if n_fresh:
+                    block[mask] = fresh_block[fresh_at:fresh_at + n_fresh]
+                    stamps[mask] = fresh_stamps[fresh_at:fresh_at + n_fresh]
+                old_at += n_old
+                fresh_at += n_fresh
+                yield block, stamps
+
+        artifact = None
+        if isinstance(self.matrix, np.memmap) and os.environ.get('FLEX_VEC_MEMMAP'):
+            artifact = self._artifact_paths(db, table, self.dims)
+        if untouched and not fresh:
+            # Only the generation moved (a window rewrite, a no-op update).
+            succ.matrix = self.matrix
+            succ.timestamps = self.timestamps
+            succ.source_mtime_ns = self.source_mtime_ns
+        elif artifact is not None:
+            matrix_path = artifact['matrix']
+            timestamp_path = artifact['timestamps']
+            manifest_path = artifact['manifest']
+            matrix_path.parent.mkdir(parents=True, exist_ok=True)
+            tag = f"{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            matrix_tmp = matrix_path.with_name(f"{matrix_path.name}.{tag}")
+            timestamp_tmp = timestamp_path.with_name(f"{timestamp_path.name}.{tag}")
+            manifest_tmp = manifest_path.with_name(f"{manifest_path.name}.{tag}")
+            write_stamps = keep_stamps or has_timestamp
+            try:
+                matrix_stream = _open_npy_stream(matrix_tmp, np.float32, (total, self.dims))
+                stamp_stream = (
+                    _open_npy_stream(timestamp_tmp, np.float64, (total,))
+                    if write_stamps else None
+                )
+                try:
+                    for block, stamps in merged_blocks():
+                        matrix_stream.write(memoryview(block).cast('B'))
+                        if stamp_stream is not None:
+                            stamp_stream.write(memoryview(stamps).cast('B'))
+                finally:
+                    matrix_stream.close()
+                    if stamp_stream is not None:
+                        stamp_stream.close()
+                try:
+                    succ.source_mtime_ns = artifact['source'].stat().st_mtime_ns
+                except OSError:
+                    succ.source_mtime_ns = None
+                manifest_tmp.write_text(json.dumps({
+                    'format': 2,
+                    'source': str(artifact['source']),
+                    'source_mtime_ns': succ.source_mtime_ns,
+                    'source_generation': generation,
+                    'table': table,
+                    'stored_dim': stored_dim,
+                    'serve_dim': self.dims,
+                    'count': total,
+                    'max_rowid': succ.max_rowid,
+                }, sort_keys=True))
+                os.replace(matrix_tmp, matrix_path)
+                if stamp_stream is not None:
+                    os.replace(timestamp_tmp, timestamp_path)
+                os.replace(manifest_tmp, manifest_path)
+            except BaseException:
+                for partial in (matrix_tmp, timestamp_tmp, manifest_tmp):
+                    try:
+                        os.unlink(partial)
+                    except OSError:
+                        pass
+                raise
+            succ.matrix = np.load(matrix_path, mmap_mode='r')
+            if write_stamps:
+                succ.timestamps = np.load(timestamp_path, mmap_mode='r')
+        else:
+            matrix = np.empty((total, self.dims), dtype=np.float32)
+            timestamps = np.full(total, np.nan, dtype=np.float64)
+            at = 0
+            for block, stamps in merged_blocks():
+                matrix[at:at + len(block)] = block
+                timestamps[at:at + len(block)] = stamps
+                at += len(block)
+            succ.matrix = matrix
+            succ.timestamps = timestamps if (keep_stamps or has_timestamp) else None
+            succ.source_mtime_ns = self.source_mtime_ns
+
+        succ._load_windows(db, table)
+        if succ.content_lengths is not None:
+            try:
+                succ.load_content_lengths(db, table)
+            except Exception as error:
+                print(f"VectorCache: {table} text lengths: {error}", file=sys.stderr)
         return succ
 
     def load_columns(self, db, table: str, id_col: str = 'id'):
@@ -731,7 +1171,7 @@ class VectorCache:
 
         N = len(self.ids)
 
-        self.timestamps = np.zeros(N, dtype=np.float64)
+        self.timestamps = np.full(N, np.nan, dtype=np.float64)
         try:
             cols = {r[1] for r in db.execute(f"PRAGMA table_info([{table}])").fetchall()}
             if 'timestamp' in cols:
@@ -750,12 +1190,14 @@ class VectorCache:
 
     def search(self, query_vec: np.ndarray, *, pre_filter_ids: set = None,
                not_like_vec: np.ndarray = None,
-               diverse: bool = False, limit: int = 10, oversample: int = 200,
+               diverse: bool = False, limit: Optional[int] = 10,
+               oversample: int = 200,
                mask: np.ndarray = None, threshold: float = 0.0,
                mmr_lambda: float = 0.7,
                modifiers: dict = None, config: dict = None,
                embed_fn=None, embed_doc_fn=None,
-               token_resolver=_TOKEN_RESOLVER) -> List[Dict[str, Any]]:
+               token_resolver=_TOKEN_RESOLVER,
+               diagnostics: dict = None) -> List[Dict[str, Any]]:
         """Search for similar vectors with optional landscape modulations.
 
         Delegates to the scoring engine (score.score_candidates).
@@ -769,6 +1211,8 @@ class VectorCache:
             id_to_idx=self._id_to_idx,
             query_vec=query_vec,
             timestamps=self.timestamps,
+            windows=((self.window_matrix, self.window_owner)
+                     if self.window_matrix is not None else None),
             pre_filter_ids=pre_filter_ids,
             not_like_vec=not_like_vec,
             diverse=diverse,
@@ -782,6 +1226,7 @@ class VectorCache:
             embed_fn=embed_fn,
             embed_doc_fn=embed_doc_fn,
             token_resolver=token_resolver,
+            diagnostics=diagnostics,
         )
 
     def _mmr_select_on(self, candidates: list, similarities: np.ndarray,
@@ -838,6 +1283,12 @@ class VectorCache:
         total += sys.getsizeof(self.ids) + sys.getsizeof(self._id_to_idx)
         total += self._id_bytes
         total += len(self._id_to_idx) * sys.getsizeof(0)  # per-entry integer index
+        # The window overlay is loaded whole and resident: it counts against
+        # the declared vector budget like the matrix does.
+        if self.window_matrix is not None:
+            total += int(self.window_matrix.nbytes)
+        if self.window_owner is not None:
+            total += int(self.window_owner.nbytes)
         return total
 
     def __repr__(self):
@@ -912,6 +1363,28 @@ def query_uses_vec_ops(sql: str) -> bool:
     return call is not None
 
 
+# Forms other than vec_ops() that score against a cell's vectors. A module
+# whose materializer does so declares its form here; the query path then warms
+# the cell's cache for it and refreshes that cache when the cell has moved on,
+# exactly as it does for vec_ops().
+_VECTOR_FORMS: set[str] = set()
+
+
+def declare_vector_form(name: str) -> None:
+    if name and name.isidentifier():
+        _VECTOR_FORMS.add(name.lower())
+
+
+def query_uses_vector_form(sql: str) -> bool:
+    """Whether executable SQL calls vec_ops() or a declared vector form."""
+    if query_uses_vec_ops(sql):
+        return True
+    if not _VECTOR_FORMS:
+        return False
+    pattern = r"\b(?:" + "|".join(sorted(_VECTOR_FORMS)) + r")\s*\("
+    return re.search(pattern, _mask_sql_data(sql), re.IGNORECASE) is not None
+
+
 def materialize_vec_ops(db, sql: str) -> str:
     """Transparently materialize vec_ops() as a temp table.
 
@@ -976,8 +1449,9 @@ def materialize_vec_ops(db, sql: str) -> str:
         if isinstance(results, dict) and 'error' in results:
             return json.dumps(results)
         return sql
-    if not results:
-        return json.dumps({"error": "vec_ops returned 0 results — pre-filter may have matched no chunks. Check your WHERE clause."})
+    # An empty result is an empty set, not an error: the query ran and
+    # nothing matched.  The relation below keeps its columns so the outer SQL
+    # still runs against it.
 
     # Populate temp table (unique name per call for HTTP concurrency)
     # Dynamic column construction: discover all _-prefixed columns
@@ -1002,7 +1476,10 @@ def materialize_vec_ops(db, sql: str) -> str:
         base_cols.extend([('cell_id', 'TEXT'), ('native_id', 'TEXT')])
     extra_cols = []
     if results:
-        for key in sorted(results[0].keys()):
+        # Enrichment keys can differ per row (a notice may sit on some rows),
+        # so take the union rather than the first row's keys.
+        keys = sorted({k for r in results for k in r})
+        for key in keys:
             if key.startswith('_'):
                 # Find first non-None value across results for type inference
                 val = next((r[key] for r in results if r.get(key) is not None), None)
@@ -1026,6 +1503,48 @@ def materialize_vec_ops(db, sql: str) -> str:
 
     # Rewrite: replace vec_ops(...) with temp table
     return sql[:start.start()] + tmp_name + sql[end_pos:]
+
+
+# The warm caches this process is serving, by source database path. A materializer
+# receives only a connection; here it finds the matrix already being served instead
+# of loading a second copy on the query thread. Entries are weak, so publishing a
+# cache never keeps an evicted one alive.
+_WARM_CACHES: dict[str, dict] = {}
+
+
+def _main_database_path(conn) -> str | None:
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                return row[2] or None
+    except Exception:
+        return None
+    return None
+
+
+def publish_warm_caches(conn, caches: dict) -> None:
+    """Record the caches being registered on this connection for its main database."""
+    import weakref
+    path = _main_database_path(conn)
+    if not path or not caches:
+        return
+    try:
+        _WARM_CACHES[path] = {
+            table: weakref.ref(cache) for table, cache in caches.items()
+            if isinstance(cache, VectorCache)
+        }
+    except TypeError:
+        pass
+
+
+def warm_cache_for(conn, table: str = "_raw_chunks"):
+    """The serving process's warm VectorCache for this connection's main database, or None."""
+    path = _main_database_path(conn)
+    reference = (_WARM_CACHES.get(path) or {}).get(table) if path else None
+    cache = reference() if reference is not None else None
+    if cache is None or cache.matrix is None or not cache.ids:
+        return None
+    return cache
 
 
 def register_vec_ops(conn, caches: dict, embed_fn, cell_config: dict = None,
@@ -1053,6 +1572,7 @@ def register_vec_ops(conn, caches: dict, embed_fn, cell_config: dict = None,
     """
     import json
     cfg = cell_config or {}
+    publish_warm_caches(conn, caches)
 
     def vec_ops_fn(*args):
         if len(args) < 1:
@@ -1152,10 +1672,29 @@ def register_vec_ops(conn, caches: dict, embed_fn, cell_config: dict = None,
         else:
             query_vec = np.squeeze(embed_fn(query_text))
 
-        limit = 500
+        # No result bound unless the query sets one (pool:N, or SQL LIMIT).
+        limit = None
         if modifiers and modifiers.get('limit'):
             limit = modifiers['limit']
 
+        # A structural token compares its candidates pairwise, so its cost grows
+        # with the square of the set. An unbounded set is refused at a declared
+        # value; nothing is cut.
+        if modifiers and modifiers.get('extra_tokens'):
+            from flex.limits import declared
+            structure_max = declared("FLEX_STRUCTURE_MAX_CANDIDATES")
+            candidates = len(pre_filter_ids) if pre_filter_ids is not None else cache.size
+            if limit is not None:
+                candidates = min(candidates, int(limit))
+            if structure_max and candidates > structure_max:
+                tokens = ", ".join(modifiers['extra_tokens'])
+                return json.dumps({"error": (
+                    f"vec_ops: {tokens} would compare {candidates} candidates pairwise; "
+                    f"FLEX_STRUCTURE_MAX_CANDIDATES is {structure_max}. "
+                    "Bound the set with pool:N or a pre-filter."
+                )})
+
+        diagnostics = {}
         results = cache.search(
             query_vec,
             pre_filter_ids=pre_filter_ids,
@@ -1166,15 +1705,37 @@ def register_vec_ops(conn, caches: dict, embed_fn, cell_config: dict = None,
             token_resolver=token_resolver,
             diverse=bool(modifiers.get('diverse')) if modifiers else False,
             limit=limit,
-            oversample=min(limit * 3, cache.size),
+            oversample=cache.size if limit is None else min(limit * 3, cache.size),
             mask=visibility_mask,
+            diagnostics=diagnostics,
         )
+
+        # What this result left out or could not know, stated in the result.
+        notices = []
+        excluded = int(getattr(cache, 'excluded_other_width', 0) or 0)
+        if excluded:
+            notices.append(
+                f"{excluded} embedded row(s) of another vector width are not "
+                f"in the vector index and cannot appear in these results"
+            )
+        if hidden_visibility_ids:
+            notices.append(
+                f"{len(hidden_visibility_ids)} chunk(s) in hidden sessions are "
+                f"excluded by the cell's visibility policy"
+            )
+        unknown_ts = diagnostics.get('timestamp_unknown')
+        if unknown_ts:
+            notices.append(
+                f"temporal decay left {unknown_ts} candidate(s) undecayed: "
+                f"their timestamp is missing or unreadable"
+            )
+        notice_json = json.dumps(notices) if notices else None
+
         rendered = []
         for result in results:
-            item = {
-                key: (round(value, 4) if key == 'score' else value)
-                for key, value in result.items()
-            }
+            item = dict(result)  # the full score, as scored
+            if notice_json is not None:
+                item['_notices'] = notice_json
             if result_coordinates is not None:
                 coordinate = result_coordinates.get(str(result.get('id')))
                 if coordinate is None:
