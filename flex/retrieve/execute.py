@@ -19,95 +19,38 @@ Usage:
 import json
 import sqlite3
 import sys
-import threading
 from pathlib import Path
 
 from flex.retrieve.vec_ops import materialize_vec_ops
 from flex.retrieve.keyword import materialize_keyword
-from flex import engine as _engine
-
-# Module-level cache — survives across calls within a process.
-# {cell_name: {'caches': {table: VectorCache}, 'config': dict, 'mtime': float,
-#              'model': str|None, 'serve_dim': int|None}}
-_cache_state: dict = {}
-_cache_lock = threading.Lock()
-
-# Unified with engine.py: same resolver (_query_embedder_for), same cache-state
-# shape (build_vec_state), same incremental-append policy (refresh_vec_state) —
-# so this path serves a tagged cell identically to the MCP path.
-
-
-def _build_cache(db, name: str, db_path: Path) -> dict | None:
-    """Build VectorCache state for a cell — delegates to engine.build_vec_state
-    so this path and the MCP path resolve the same way for a tagged cell."""
-    mtime = db_path.stat().st_mtime if db_path.exists() else 0
-    return _engine.build_vec_state(name, db, mtime)
-
-
-def _register_udf(db: sqlite3.Connection, state: dict):
-    """Register vec_ops UDF on a connection using cached VectorCache —
-    delegates to engine.register_vec_udf (the shared tag-aware resolver)."""
-    _engine.register_vec_udf(db, state)
-
-
-def _try_append(state: dict, db) -> bool:
-    """Incremental refresh of a cached state — thin bool-returning wrapper
-    around engine.refresh_vec_state (the shared append/rebuild policy), kept
-    for API compatibility with existing callers/tests. Returns True if all
-    tables appended cleanly (successors swapped in), False if a full rebuild
-    is needed."""
-    return _engine.refresh_vec_state(state, db) == 'appended'
-
 
 def open_cell_for_query(name: str, force_refresh: bool = False) -> sqlite3.Connection:
     """Open a cell connection with vec_ops registered and ready.
 
-    Caches VectorCache across calls. Refreshes when cell mtime changes.
-
-    Args:
-        name: Cell name (resolved via registry)
-        force_refresh: Force VectorCache rebuild
+    vec_ops scores by SQL on sqlite-vec over the serving store, or over the
+    cell's own embeddings when the store does not hold it, exactly as the MCP
+    path does. Nothing is cached between calls; force_refresh is accepted for
+    compatibility and has nothing to refresh.
 
     Returns:
         sqlite3.Connection with vec_ops and keyword ready to use via execute()
     """
+    del force_refresh
     from flex.registry import resolve_cell
     from flex.core import open_cell
+    from flex.retrieve import vec_sql
 
     p = resolve_cell(name)
     if p is None:
         raise FileNotFoundError(f"Cell '{name}' not found in registry")
-
     db_path = Path(p) if not isinstance(p, Path) else p
     if not db_path.exists():
         raise FileNotFoundError(f"Cell file not found: {db_path}")
-
     db = open_cell(str(db_path))
-
-    # Check cache freshness
-    current_mtime = db_path.stat().st_mtime
-    state = _cache_state.get(name)
-
-    if state and state['mtime'] == current_mtime and not force_refresh:
-        _register_udf(db, state)
-    else:
-        with _cache_lock:
-            state = _cache_state.get(name)
-            if state and state['mtime'] == current_mtime and not force_refresh:
-                _register_udf(db, state)
-            elif state and not force_refresh and _try_append(state, db):
-                # Incremental: only new rows read; in-flight consumers keep
-                # their old self-consistent cache objects.
-                state['mtime'] = current_mtime
-                _register_udf(db, state)
-            else:
-                new_state = _build_cache(db, name, db_path)
-                if new_state:
-                    _cache_state[name] = new_state
-                    _register_udf(db, new_state)
-                    print(f"[flex] VectorCache {'refreshed' if state else 'warmed'}: "
-                          f"{name} ({list(new_state['caches'].keys())})", file=sys.stderr)
-
+    try:
+        vec_sql.register_for_cell(db)
+    except Exception as exc:
+        print(f"[flex] {name}: semantic scoring unavailable ({exc})", file=sys.stderr)
     return db
 
 

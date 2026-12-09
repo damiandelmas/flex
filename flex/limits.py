@@ -45,10 +45,8 @@ _DECLARED = [
     _s("FLEX_EXECUTOR_THREADS", 28, int, "threads", "worker threads running queries"),
     _s("FLEX_HTTP_KEEPALIVE_S", 120, int, "s", "idle seconds before an HTTP connection is closed"),
     # Serving: vector cache
-    _s("FLEX_VEC_BUDGET_MB", 8192, int, "MiB", "resident vector-cache memory (matrix and window vectors) before eviction"),
-    _s("FLEX_VEC_DEBOUNCE_S", 60, float, "s", "how long a stale warm matrix is served before a rebuild is considered"),
-    _s("FLEX_VEC_REBUILD_MIN_S", 300, float, "s", "least time between rebuilds of one matrix"),
     _s("FLEX_STRUCTURE_MAX_CANDIDATES", 5000, int, "candidates", "candidates a structural token may compare pairwise in one query"),
+    _s("FLEX_DOORS_TOLERANCE", 1e-4, float, "score", "largest score difference the door check accepts between two doors for the same row"),
     # Serving: held result windows (apply only when a gate is declared)
     _s("FLEX_RESULT_WINDOW_TTL", 600, float, "s", "lifetime of a held result window"),
     _s("FLEX_RESULT_WINDOW_COUNT", 32, int, "windows", "held result windows kept"),

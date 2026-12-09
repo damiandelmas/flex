@@ -4,6 +4,41 @@ Public changes to **flex** ([getflex.dev](https://getflex.dev)).
 
 ---
 
+## 0.58.0 — December 8, 2026
+
+Similarity is scored by SQL on sqlite-vec over a serving store, and the engine
+holds no vectors.
+
+**Scoring in SQL**
+
+- Every `vec_ops` score is one SQL statement on sqlite-vec, written by flex's
+  scoring module (`flex/retrieve/store_sql.py`) over the serving store: unit
+  vectors at the serving width, rows embedded since the store's last update read
+  from the source, a long chunk scored by its best window, and hidden sessions
+  never scored.
+- A plain nearest-neighbour query reads int8 codes first and rescores exactly
+  every row that could still qualify, so the result equals the full scan.
+- The engine keeps no vectors in memory. The vector cache, its warm-up, memory
+  budget and background refresh are gone, and a restarted service answers its
+  first query without warming. `FLEX_VEC_BUDGET_MB`, `FLEX_VEC_REBUILD_MIN_S`
+  and `FLEX_VEC_DEBOUNCE_S` are removed.
+- `diverse` needs `pool:N`, and the `_z` column is no longer produced.
+
+**Serving store**
+
+- `flex serving build|apply|status` manages the store. The worker applies
+  each embedding turn's changes from the source's change log; a source that has
+  not changed is left alone.
+- Retrieval worlds score by SQL over their members' serving tables, and map
+  only the rows a query returns to world ids.
+
+**Dependencies**
+
+- `sqlite-vec` (0.1.9 up to 0.2) is a runtime dependency. `FLEX_SQLITE_VEC`
+  points the engine at a pinned build instead.
+
+---
+
 ## 0.57.0 — December 5, 2026
 
 Whole results by default, whole text at ingestion, and a vector cache that

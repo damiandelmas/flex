@@ -50,10 +50,6 @@ try:
     from flex.engine import (
         get_embedder as _engine_get_embedder,
         warm_embedder,
-        build_vec_state as _engine_build_vec_state,
-        refresh_vec_state as _engine_refresh_vec_state,
-        vector_state_is_current as _engine_vector_state_is_current,
-        register_vec_udf,
         execute_preset as _engine_execute_preset,
         materialize as _engine_materialize,
     )
@@ -101,302 +97,9 @@ def _declared_limit(name: str, cast=float):
 # Cell Management
 # ============================================================
 
-# VectorCache state — long-lived embedding matrices, independent of connections.
-# {cell_name: {'caches': {table: VectorCache}, 'config': dict, 'mtime': float}}
-_vec_state: dict = {}
-_vec_locks: dict[str, threading.Lock] = {}  # per-cell locks (avoids global serialization)
-_vec_locks_guard = threading.Lock()  # protects _vec_locks dict creation only
-
-# Freshness of a warm VectorCache is a declared value.  Unset (the default)
-# means a cache that has drifted from its cell is refreshed in the background
-# at once, and any query served from the older matrix meanwhile says so (see
-# _note_vector_staleness).  FLEX_VEC_DEBOUNCE_S and FLEX_VEC_REBUILD_MIN_S let
-# an operator trade freshness for rebuild cost; the notice still applies.
-_VEC_REBUILD_DEBOUNCE_S = _declared_limit("FLEX_VEC_DEBOUNCE_S") or 0.0
-
-
-def _vec_rebuild_min_s() -> float:
-    """Minimum age of a warm cache before generation drift alone rebuilds it.
-
-    Declared by FLEX_VEC_REBUILD_MIN_S; zero unless set.
-    """
-    return _declared_limit("FLEX_VEC_REBUILD_MIN_S") or 0.0
-
-
-# A query served from a matrix that is behind its cell records that here, on
-# the serving thread, and the response says so.  Staleness is never invisible.
-_served = threading.local()
-
-
-def _note_vector_staleness(state, name: str) -> None:
-    built = None
-    try:
-        built = max(
-            (c.loaded_at for c in (state.get('caches') or {}).values()
-             if getattr(c, 'loaded_at', None)),
-            default=None,
-        )
-    except Exception:
-        pass
-    notes = getattr(_served, 'notes', None)
-    if notes is None:
-        notes = _served.notes = []
-    when = (
-        datetime.fromtimestamp(built, timezone.utc).isoformat(timespec='seconds')
-        if built else "an earlier time"
-    )
-    notes.append(
-        f"vectors for {name} are behind the cell: served from the matrix "
-        f"loaded {when}; a refresh is in progress"
-    )
-
-
-def _take_vector_notices() -> list[str]:
-    notes = getattr(_served, 'notes', None) or []
-    _served.notes = []
-    return notes
-
-
-def _vec_drift_within_floor(state, db, now: float | None = None) -> bool:
-    """True when a warm cache is behind ONLY on vector generation and was
-    built/loaded less than FLEX_VEC_REBUILD_MIN_S ago.
-
-    A generation-aware cache rebuilds in full (not append) on any generation
-    move, so a cell embedding continuously would rebuild back to back. Serving
-    the slightly stale matrix inside the floor bounds that cost. Config, model
-    and serve_dim drift are not covered: they make the cache invalid, not merely
-    behind, and still rebuild immediately.
-    """
-    if not (HAS_ENGINE and state):
-        return False
-    try:
-        built = max(
-            (c.loaded_at for c in (state.get('caches') or {}).values()
-             if getattr(c, 'loaded_at', None)),
-            default=None,
-        )
-        recorded = state.get('vector_generations')
-        if built is None or not isinstance(recorded, dict) or not recorded:
-            return False
-        if ((time.time() if now is None else now) - built) >= _vec_rebuild_min_s():
-            return False
-        from flex.retrieve.vector_generation import vector_generation
-        probe = dict(state)
-        probe['vector_generations'] = {
-            t: vector_generation(db, t) for t in recorded
-        }
-        return _engine_vector_state_is_current(probe, db) is True
-    except Exception:
-        return False
-
-def _effective_memory_mb() -> int:
-    values = []
-    try:
-        values.append(
-            int(os.sysconf('SC_PAGE_SIZE')) * int(os.sysconf('SC_PHYS_PAGES'))
-        )
-    except (AttributeError, OSError, ValueError):
-        pass
-    for path in (
-        Path('/sys/fs/cgroup/memory.max'),
-        Path('/sys/fs/cgroup/memory/memory.limit_in_bytes'),
-    ):
-        try:
-            raw = path.read_text().strip()
-            if raw != 'max':
-                value = int(raw)
-                if 0 < value < (1 << 60):
-                    values.append(value)
-        except (OSError, ValueError):
-            pass
-    return (min(values) // (1024 * 1024)) if values else 8192
-
-
-def _default_vec_budget_mb() -> int:
-    effective = _effective_memory_mb()
-    service_cap = max(1536, min(4096, effective // 4))
-    # Keep cache admission inside the service's own MemoryMax, not merely
-    # inside host RAM. The fp32 model is ~910MB steady-state; reserve 1280MB
-    # for it, Python, SQLite, transports, and inference temporaries.
-    return max(256, min(2048, effective // 8, service_cap - 1280))
-
-
-# Resident cache budget includes matrices, timestamps, ID strings, list, and
-# dict storage.  It intentionally excludes the separately-observed model owner.
-# The budget is a declared value (FLEX_VEC_BUDGET_MB, default in flex/limits.py,
-# 0 = none).  It counts the matrix and the window vectors (VectorCache.
-# memory_bytes).  _default_vec_budget_mb() is the old computed suggestion; it
-# is not applied.
-_VEC_BUDGET_BYTES = int(
-    (_declared_limit('FLEX_VEC_BUDGET_MB') or 0) * 1024 * 1024
-)
-
-
-def _state_matrix_bytes(state: dict) -> int:
-    """Estimated retained cache bytes for one cell's state."""
-    total = 0
-    for cache in (state.get('caches') or {}).values():
-        m = getattr(cache, 'matrix', None)
-        if m is not None:
-            total += int(getattr(cache, 'memory_bytes', m.nbytes))
-    return total
-
-
-def _enforce_vec_budget(current: str | None = None):
-    """Evict least-recently-used cell caches until under _VEC_BUDGET_BYTES.
-
-    Never evicts `current` (the cell being served right now). Dict deletion
-    is atomic; a concurrently rebuilding cell simply re-inserts afterward
-    and the next sweep re-evaluates. In-flight queries hold their own
-    state references and are unaffected by eviction.
-    """
-    if _VEC_BUDGET_BYTES <= 0:
-        return
-    try:
-        sizes = {name: _state_matrix_bytes(s) for name, s in list(_vec_state.items())}
-        total = sum(sizes.values())
-        if total <= _VEC_BUDGET_BYTES:
-            return
-        by_age = sorted(
-            (name for name in sizes if name != current),
-            key=lambda n: _vec_state.get(n, {}).get('last_used', 0.0),
-        )
-        for name in by_age:
-            if total <= _VEC_BUDGET_BYTES:
-                break
-            state = _vec_state.pop(name, None)
-            if state is None:
-                continue
-            total -= sizes.get(name, 0)
-            print(f"[flex-mcp]   {name}: vec_cache evicted "
-                  f"({sizes.get(name, 0) // (1024*1024)}MB, LRU over budget)",
-                  file=sys.stderr)
-    except Exception:
-        pass  # budget enforcement must never break a query
-
-
-# Background VectorCache refresh — the rebuild must NEVER run on the query
-# thread. A drifted cell serves its existing (slightly stale) matrix immediately
-# and refreshes in a daemon thread; the result swaps in atomically (append =
-# per-table dict swap; full rebuild = whole-state swap). One refresh per cell at
-# a time. This is what keeps warm queries at ~ms instead of paying a 30s rebuild.
-_vec_bg_inflight: set[str] = set()
-_vec_bg_guard = threading.Lock()
-
-
-_length_fill_inflight: set[str] = set()
-
-
-def _schedule_length_fill(name: str) -> None:
-    """Complete a cell's cached text lengths off the query path.
-
-    The first fill reads every row's text once, which for a large cell is a
-    long pass over the database. Later builds adopt the saved lengths and look
-    up only the rows that are new.
-    """
-    state = _vec_state.get(name)
-    cache = ((state or {}).get('caches') or {}).get('_raw_chunks')
-    if cache is None:
-        return
-    lengths = getattr(cache, 'content_lengths', None)
-    if lengths is not None and not (lengths < 0).any():
-        return
-    with _vec_bg_guard:
-        if name in _length_fill_inflight:
-            return
-        _length_fill_inflight.add(name)
-
-    def _worker():
-        try:
-            bgdb = _open_query_cell(_db_path(name))
-            try:
-                started = time.time()
-                remaining = cache.load_content_lengths(bgdb, '_raw_chunks', full_scan=True)
-                if remaining is not None:
-                    print(f"[flex-mcp]   {name}: text lengths ready "
-                          f"({remaining} unknown, {time.time() - started:.0f}s)", file=sys.stderr)
-            finally:
-                bgdb.close()
-        except Exception as e:
-            print(f"[flex-mcp]   {name}: text length fill failed: {e}", file=sys.stderr)
-        finally:
-            with _vec_bg_guard:
-                _length_fill_inflight.discard(name)
-
-    threading.Thread(target=_worker, daemon=True, name=f"lengths-{name}").start()
-
-
-def _schedule_vec_refresh(name: str, cell_lock: threading.Lock) -> None:
-    """Refresh a cell's VectorCache off the query thread. No-op if one is
-    already running for this cell. Uses its OWN connection — sqlite handles are
-    not shareable across threads."""
-    with _vec_bg_guard:
-        if name in _vec_bg_inflight:
-            return
-        _vec_bg_inflight.add(name)
-
-    def _worker():
-        try:
-            if not cell_lock.acquire(blocking=False):
-                return  # a build is already in progress; it will pick up the drift
-            try:
-                p = _db_path(name)
-                if not p.exists():
-                    return
-                cur_mtime = p.stat().st_mtime
-                state = _vec_state.get(name)
-                bgdb = _open_query_cell(p)
-                try:
-                    generation_current = (
-                        _engine_vector_state_is_current(state, bgdb)
-                        if state else None
-                    )
-                    if state and (
-                        generation_current is True
-                        or (generation_current is None
-                            and state.get('mtime') == cur_mtime)
-                    ):
-                        state['mtime'] = cur_mtime
-                        return  # already fresh
-                    if generation_current is False and _vec_drift_within_floor(state, bgdb):
-                        return  # warm, generation-only drift: floor not elapsed
-                    refreshed = None
-                    if state:
-                        try:
-                            refreshed = _engine_refresh_vec_state(state, bgdb)
-                        except Exception:
-                            refreshed = None
-                    if refreshed == 'appended':
-                        state['mtime'] = cur_mtime
-                        state['last_used'] = time.time()
-                        print(f"[flex-mcp]   {name}: vec_cache appended (bg)", file=sys.stderr)
-                    else:
-                        new_state = _engine_build_vec_state(name, bgdb, cur_mtime)
-                        served = set((state or {}).get('caches') or {})
-                        if new_state and not served <= set(new_state.get('caches') or {}):
-                            # A rebuild that lost a table is not an improvement on
-                            # the matrix being served: keep serving, and say so.
-                            lost = sorted(served - set(new_state.get('caches') or {}))
-                            print(f"[flex-mcp]   {name}: bg rebuild lost {lost}; "
-                                  "keeping the served cache", file=sys.stderr)
-                        elif new_state:
-                            new_state['last_used'] = time.time()
-                            _vec_state[name] = new_state
-                            print(f"[flex-mcp]   {name}: vec_cache rebuilt (bg)", file=sys.stderr)
-                            _enforce_vec_budget(current=name)
-                            _schedule_length_fill(name)
-                finally:
-                    bgdb.close()
-            finally:
-                cell_lock.release()
-        except Exception as e:
-            print(f"[flex-mcp]   {name}: bg vec refresh failed: {e}", file=sys.stderr)
-        finally:
-            with _vec_bg_guard:
-                _vec_bg_inflight.discard(name)
-
-    threading.Thread(target=_worker, name=f"vec-refresh-{name}", daemon=True).start()
-
+# Similarity is scored by SQL on sqlite-vec over the serving store (see
+# _serve_by_sql). This process holds no vector matrices, so there is no cache
+# state, budget, background refresh or warm-up.
 
 # Known cells (just names, for instructions). Populated at startup + lazily.
 _known_cells: set[str] = set()
@@ -421,13 +124,13 @@ def _set_warmup_state(**updates):
 
 
 def get_warmup_state() -> dict:
-    """Return a snapshot of background VectorCache warmup progress."""
+    """Warm-up status, kept for health reporting: there is nothing to warm."""
     with _warmup_lock:
         state = dict(_warmup_state)
         state['cells'] = list(state.get('cells') or [])
         state['errors'] = list(state.get('errors') or [])
-    state['vec_cached_cells'] = sorted(_vec_state.keys())
-    state['vec_cached_count'] = len(_vec_state)
+    state['vec_cached_cells'] = []
+    state['vec_cached_count'] = 0
     return state
 
 
@@ -466,6 +169,20 @@ def _db_mtime(name: str) -> float:
 def _open_query_cell(path: Path) -> sqlite3.Connection:
     """Open a cell for MCP reads, tolerating read-only sandboxes."""
     return open_cell_readonly(path)
+
+
+def _serve_by_sql(name: str, db: sqlite3.Connection) -> bool:
+    """Register vec_ops on this connection, scored by SQL on sqlite-vec over the
+    serving store, or over the cell's own embeddings when the store does not hold
+    it. Nothing is loaded into memory."""
+    if not HAS_ENGINE:
+        return False
+    try:
+        from flex.retrieve import vec_sql
+        return vec_sql.register_for_cell(db)
+    except Exception as exc:
+        print(f"[flex-mcp]   {name}: semantic scoring unavailable ({exc})", file=sys.stderr)
+        return False
 
 
 @contextmanager
@@ -534,159 +251,13 @@ def get_cell(name: str, warm_vec: bool = True):
             except Exception:
                 pass  # server may not be initialized yet during startup
 
-        # Check if VectorCache needs warming or refreshing.
-        # The daemon writes to cell .db every ~2s (mtime changes), but embedding
-        # rows change much less often. Debounce: only rebuild if mtime drifted
-        # by more than _VEC_REBUILD_DEBOUNCE_S, or if no cache exists yet (warmup).
-        current_mtime = p.stat().st_mtime
-        state = _vec_state.get(name)
-        generation_current = (
-            _engine_vector_state_is_current(state, db)
-            if HAS_ENGINE and state else None
-        )
-
-        if not warm_vec or cell_is_no_embed(db):
-            # embed-off cell → only NULL embeddings; never warm a VectorCache
-            # (would be a phantom empty scoring surface). Serve FTS/SQL/structural
-            # only — the query surface @orient marks semantic-scoring INERT.
-            pass
-        elif HAS_ENGINE and state and (
-            generation_current is True
-            or (generation_current is None and state['mtime'] == current_mtime)
-        ):
-            # Cache is fresh — just register UDF on this connection
-            state['mtime'] = current_mtime
-            state['last_used'] = time.time()
-            register_vec_udf(db, state)
-        elif HAS_ENGINE and not _no_embed:
-            # Debounce: if cache exists and mtime drift is small, reuse stale cache.
-            # Embeddings are mostly append-only — a slightly stale cache misses new
-            # rows but doesn't return wrong results. First warmup (state None) always runs.
-            if (
-                state
-                and (
-                    (generation_current is not False
-                     and (current_mtime - state['mtime']) < _VEC_REBUILD_DEBOUNCE_S)
-                    or (generation_current is False
-                        and _vec_drift_within_floor(state, db))
-                )
-            ):
-                state['last_used'] = time.time()
-                register_vec_udf(db, state)
-                _note_vector_staleness(state, name)
-            else:
-                # Per-cell lock — rebuilding one cell doesn't block queries on others
-                with _vec_locks_guard:
-                    if name not in _vec_locks:
-                        _vec_locks[name] = threading.Lock()
-                    cell_lock = _vec_locks[name]
-
-                if state is not None:
-                    # WARM but drifted: serve the existing matrix NOW (~ms), and
-                    # refresh in the background. The query NEVER blocks on a
-                    # rebuild — staleness is bounded to the newest rows, never
-                    # wrong results. This is the fix for the 30s timeouts: the
-                    # fetchall+vstack rebuild no longer runs on the query thread.
-                    state['last_used'] = time.time()
-                    register_vec_udf(db, state)
-                    _note_vector_staleness(state, name)
-                    _schedule_vec_refresh(name, cell_lock)
-                else:
-                    # COLD (no cache yet — first warmup or post-eviction): there
-                    # is nothing to serve, so build synchronously under the lock.
-                    # Rare; only the very first touch of a cell pays this.
-                    with cell_lock:
-                        state = _vec_state.get(name)
-                        if state is not None:
-                            state['last_used'] = time.time()
-                            register_vec_udf(db, state)
-                        else:
-                            new_state = _engine_build_vec_state(name, db, current_mtime)
-                            if new_state:
-                                new_state['last_used'] = time.time()
-                                _vec_state[name] = new_state
-                                register_vec_udf(db, new_state)
-                                print(f"[flex-mcp]   {name}: vec_cache warmed"
-                                      f" ({list(new_state['caches'].keys())})", file=sys.stderr)
-                                _enforce_vec_budget(current=name)
-                                _schedule_length_fill(name)
+        if warm_vec and not _no_embed and not cell_is_no_embed(db):
+            # vec_ops scores by SQL on sqlite-vec; no matrix is loaded.
+            _serve_by_sql(name, db)
 
         yield db
     finally:
         db.close()
-
-
-def _resolve_current_vector_state(name: str) -> dict | None:
-    """Synchronously return vector state for an exact current cell generation.
-
-    Physical-cell queries may serve a slightly stale warm cache while a daemon
-    refreshes it. A composed retrieval world cannot: all member vectors must
-    describe the same accepted member generations before one global scoring
-    pass. This resolver therefore rebuilds a drifted member synchronously and
-    publishes it to the ordinary process cache only when the database mtime was
-    stable across the build.
-    """
-    if _no_embed or not HAS_ENGINE:
-        return None
-    metadata = registry_cell_metadata(name)
-    if not metadata or not metadata.get("active", 1):
-        return None
-    try:
-        path = _db_path(name)
-    except FileNotFoundError:
-        return None
-    if not path.is_file():
-        return None
-    resolved_path = str(path.resolve())
-
-    with _vec_locks_guard:
-        cell_lock = _vec_locks.setdefault(name, threading.Lock())
-
-    with cell_lock:
-        current_mtime = path.stat().st_mtime
-        state = _vec_state.get(name)
-        if state is not None and state.get("path") == resolved_path:
-            probe = _open_query_cell(path)
-            try:
-                generation_current = _engine_vector_state_is_current(state, probe)
-            finally:
-                probe.close()
-            if (
-                generation_current is True
-                or (generation_current is None
-                    and state.get("mtime") == current_mtime)
-            ):
-                state["mtime"] = current_mtime
-                state["last_used"] = time.time()
-                return state
-
-        for _attempt in range(2):
-            before_mtime = path.stat().st_mtime
-            db = _open_query_cell(path)
-            try:
-                if cell_is_no_embed(db):
-                    return None
-                new_state = _engine_build_vec_state(name, db, before_mtime)
-            finally:
-                db.close()
-            after_mtime = path.stat().st_mtime
-            if before_mtime != after_mtime:
-                continue
-            if new_state is None:
-                return None
-            built_path = new_state.get("path")
-            if built_path is not None and str(Path(built_path).resolve()) != resolved_path:
-                continue
-            new_state["mtime"] = after_mtime
-            # This resolver opened the exact Registry path itself. Stamp that
-            # boundary even for legacy/test builders that predate state-path
-            # metadata; a mismatched non-empty builder path is rejected above.
-            new_state["path"] = resolved_path
-            new_state["last_used"] = time.time()
-            _vec_state[name] = new_state
-            _enforce_vec_budget(current=name)
-            return new_state
-        return None
 
 
 _no_embed = False
@@ -733,24 +304,12 @@ def init(
             completed_at=time.time(),
         )
         print("[flex-mcp] Skipping embeddings", file=sys.stderr)
-    elif warm:
-        print(f"[flex-mcp] Warming {len(active_names)} of {len(cell_names)} cells...", file=sys.stderr)
-        _warm_all(active_names)
     else:
-        _set_warmup_state(
-            status='deferred',
-            total=len(active_names),
-            completed=0,
-            current=None,
-            cells=list(active_names),
-            errors=[],
-            started_at=None,
-            completed_at=None,
-        )
-        print(f"[flex-mcp] Deferring warmup for {len(active_names)} of {len(cell_names)} cells", file=sys.stderr)
+        _set_warmup_state(status='not-needed', total=0, completed=0, current=None,
+                          cells=[], errors=[], started_at=None, completed_at=time.time())
 
     server.instructions = build_instructions()
-    print(f"[flex-mcp] {len(_known_cells)} cells, {len(_vec_state)} cached", file=sys.stderr)
+    print(f"[flex-mcp] {len(_known_cells)} cells; similarity scored by SQL, nothing to warm", file=sys.stderr)
 
 
 def get_server() -> Server:
@@ -758,76 +317,9 @@ def get_server() -> Server:
     return server
 
 
-def _warm_all(cell_names: list[str]):
-    """Pre-warm explicitly selected VectorCaches without loading a model.
-
-    Cache construction reads stored vectors.  Query/document embedders remain
-    lazy so a prewarm roster cannot pin a per-process ONNX session before any
-    semantic request exists.
-    """
-    if not HAS_ENGINE:
-        _set_warmup_state(
-            status='skipped',
-            total=0,
-            completed=0,
-            current=None,
-            cells=[],
-            errors=[],
-            completed_at=time.time(),
-        )
-        print("[flex-mcp] Engine not installed — skipping warmup", file=sys.stderr)
-        return
-    _set_warmup_state(
-        status='running',
-        total=len(cell_names),
-        completed=0,
-        current=None,
-        cells=list(cell_names),
-        errors=[],
-        started_at=time.time(),
-        completed_at=None,
-    )
-    completed = 0
-    errors = []
-    for name in cell_names:
-        _set_warmup_state(current=name)
-        try:
-            with get_cell(name):
-                pass  # just warming the cache, context manager closes connection
-        except Exception as e:
-            msg = f"{name}: {e}"
-            errors.append(msg)
-            print(f"[flex-mcp]   {msg}", file=sys.stderr)
-        completed += 1
-        _set_warmup_state(completed=completed, errors=list(errors))
-    _set_warmup_state(
-        status='error' if errors else 'complete',
-        current=None,
-        completed=completed,
-        errors=list(errors),
-        completed_at=time.time(),
-    )
-
-
 def warm_cells(cell_names: list[str]):
-    """Public lifecycle hook for deferred VectorCache warmup."""
-    if not cell_names:
-        return
-    print(f"[flex-mcp] Warming {len(cell_names)} cells in background...", file=sys.stderr)
-    try:
-        _warm_all(cell_names)
-    except Exception as e:
-        print(f"[flex-mcp] background warmup error: {e}", file=sys.stderr)
-        return
-    state = get_warmup_state()
-    if state.get('status') == 'error':
-        print(
-            f"[flex-mcp] Background warmup finished with "
-            f"{len(state.get('errors') or [])} error(s) ({len(_vec_state)} cached)",
-            file=sys.stderr,
-        )
-    else:
-        print(f"[flex-mcp] Background warmup complete ({len(_vec_state)} cached)", file=sys.stderr)
+    """Kept for callers of the old lifecycle hook: similarity holds no warm state."""
+    return None
 
 
 def execute_preset(
@@ -1519,7 +1011,7 @@ def _execute_cell_query(
         try:
             with target_opener(
                 query=query,
-                vector_state_resolver=_resolve_current_vector_state,
+                vector_state_resolver=None,
                 explicit_cells=tuple(sorted(_explicit_cells)),
                 available_cells=tuple(sorted(_known_cells)),
             ) as db:
@@ -1749,13 +1241,13 @@ async def handle_call_tool(
 
 
 def _execute_with_notices(cell, query, runtime_environ, params):
-    """Executor entry: run the query and collect notices on the same thread."""
-    _take_vector_notices()
+    """Executor entry: run the query. Vector staleness notices no longer exist:
+    statements read rows newer than the serving store from the source."""
     if params:
         result = _execute_cell_query(cell, query, runtime_environ, params)
     else:
         result = _execute_cell_query(cell, query, runtime_environ)
-    return result, _take_vector_notices()
+    return result, []
 
 
 # ============================================================

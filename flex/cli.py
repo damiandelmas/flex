@@ -1627,7 +1627,7 @@ def _query_via_local_service(cell: str, query: str) -> str | None:
     import urllib.request
 
     runtime_keys = (
-        "CODEX_THREAD_ID", "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
         "FLEX_RUNTIME_SESSION_ID", "FLEX_RUNTIME_PROVIDER",
     )
     payload = {
@@ -2369,58 +2369,54 @@ def cmd_status(args):
     )
 
 
-def cmd_warm(args):
-    """Manage the startup warm-set: which cells build VectorCaches at startup
-    (instant first query) vs lazy-load on first use. The lazy path is cheap now
-    that drifted caches refresh off the query thread — an unused cell costs no
-    RAM until queried, and only its first query pays a one-time build."""
+def cmd_serving(args):
+    """Build, update or check cells' tables in the serving store (registry v256)."""
+    import sqlite3 as _sqlite3
     from flex import registry
+    from flex.retrieve import serving_store
+    store = registry.resolve_cell("v256")
+    if store is None:
+        print("No serving store is registered (v256).")
+        raise SystemExit(1)
+    store = str(store)
+    names = list(args.cells or [])
+    if not names:
+        with _sqlite3.connect(f"file:{store}?mode=ro", uri=True) as probe:
+            keys = [r[0] for r in probe.execute("SELECT key FROM _meta WHERE key LIKE '%:source'")]
+        by_table = {c["name"].replace("-", "_"): c["name"] for c in registry.list_cells()}
+        names = [by_table[k.rsplit(":", 1)[0]] for k in keys if k.rsplit(":", 1)[0] in by_table]
+    failed = 0
+    for name in names:
+        path = registry.resolve_cell(name)
+        if path is None:
+            print(f"{name}: not registered"); failed += 1; continue
+        try:
+            if args.action == "build":
+                print(json.dumps(serving_store.build(store, str(path), name)))
+            elif args.action == "apply":
+                print(json.dumps(serving_store.apply(store, str(path), name)))
+            else:
+                t = serving_store.table_name(name)
+                with _sqlite3.connect(f"file:{store}?mode=ro", uri=True) as s, \
+                        _sqlite3.connect(f"file:{path}?mode=ro", uri=True) as c:
+                    served = s.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                    embedded = c.execute("SELECT count(*) FROM _raw_chunks WHERE embedding IS NOT NULL").fetchone()[0]
+                    gen = s.execute("SELECT value FROM _meta WHERE key=?", (f"{t}:generation",)).fetchone()
+                print(json.dumps({"cell": name, "served": served, "embedded": embedded,
+                                  "generation": gen[0] if gen else None}))
+        except Exception as exc:
+            print(f"{name}: {exc}"); failed += 1
+    if failed:
+        raise SystemExit(1)
 
-    cells = registry.list_cells()
-    names = {c['name'] for c in cells}
-    targets = list(getattr(args, 'cells', []) or [])
 
-    if not targets:
-        warm = sorted(c['name'] for c in cells if c.get('prewarm', 0))
-        lazy = sorted(c['name'] for c in cells if not c.get('prewarm', 0))
-        print(f"Warm at startup ({len(warm)}):")
-        for n in warm:
-            print(f"  ● {n}")
-        print(f"\nLazy — load on first query ({len(lazy)}):")
-        for n in lazy:
-            print(f"  ○ {n}")
-        print("\nflex warm <name...>          mark warm   "
-              "| --off lazy | --only set the whole warm-set | --restart apply now")
-        return
-
-    unknown = [t for t in targets if t not in names]
-    if unknown:
-        print(f"Unknown cell(s): {', '.join(unknown)}")
-        return
-
-    if getattr(args, 'only', False):
-        changed = 0
-        for c in cells:
-            want = c['name'] in targets
-            if bool(c.get('prewarm', 0)) != want:
-                registry.set_prewarm(c['name'], want)
-                changed += 1
-        print(f"Warm-set is now exactly ({len(targets)}): {', '.join(sorted(targets))}"
-              f"  [{changed} changed]")
-    else:
-        on = not getattr(args, 'off', False)
-        for t in targets:
-            registry.set_prewarm(t, on)
-        print(f"Set {len(targets)} cell(s) {'warm at startup' if on else 'lazy'}: "
-              f"{', '.join(targets)}")
-
-    if getattr(args, 'restart', False):
-        import subprocess
-        subprocess.run(["systemctl", "--user", "restart", "flex-mcp"], check=False)
-        print("Restarted flex-mcp — warm-set applied.")
-    else:
-        print("Restart to apply: systemctl --user restart flex-mcp")
-
+def cmd_warm(args):
+    """Retired: similarity is scored by SQL over the serving store, and the
+    service holds no vector caches, so there is nothing to warm. The Registry's
+    prewarm column is kept for older readers and has no effect."""
+    del args
+    print("flex warm has no effect: queries score by SQL over the serving store "
+          "and nothing is held in memory or warmed at startup.")
 
 def cmd_reembed(args):
     """Convert cell(s) onto the standard (Nomic) embedding model.
@@ -2573,7 +2569,7 @@ def _gnu_flex_proxy():
     # Our commands — definitely not GNU flex
     our_commands = {
         "init", "search", "sync", "remove", "status", "health",
-        "module", "relay", "hub", "index", "warm", "reembed", "edges", "soma",
+        "module", "relay", "hub", "index", "warm", "reembed", "edges", "soma", "serving",
         "-h", "--help",
     }
     if argv[0] in our_commands:
@@ -2859,8 +2855,14 @@ def main():
     health_p.add_argument("--json", action="store_true", help="Machine-readable output")
     health_p.add_argument("--all", action="store_true", help="Include unlisted cells")
 
-    # flex warm — which cells build VectorCaches at startup vs lazy-load
-    warm_p = sub.add_parser("warm", help="Manage the startup warm-set (vs lazy-load)")
+    # flex serving — the serving store every similarity statement scores
+    serving_p = sub.add_parser("serving", help="Build, update or check cells' tables in the serving store")
+    serving_p.add_argument("action", choices=["build", "apply", "status"],
+                           help="build: write from scratch; apply: update from the change log; status: compare counts")
+    serving_p.add_argument("cells", nargs="*", help="Cell names (none = every table the store holds)")
+
+    # flex warm — retired; nothing is warmed
+    warm_p = sub.add_parser("warm", help="Retired: similarity holds no warm state")
     warm_p.add_argument("cells", nargs="*", help="Cell names to toggle (none = show current warm-set)")
     warm_p.add_argument("--off", action="store_true", help="Mark the named cells lazy (load on first query)")
     warm_p.add_argument("--only", action="store_true", help="Warm ONLY the named cells; mark all others lazy")
@@ -2904,6 +2906,8 @@ def main():
             cmd_health(args)
         elif args.command == "warm":
             cmd_warm(args)
+        elif args.command == "serving":
+            cmd_serving(args)
         elif args.command == "reembed":
             cmd_reembed(args)
         elif args.command == "relay":

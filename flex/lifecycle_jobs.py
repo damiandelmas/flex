@@ -187,6 +187,34 @@ def _embeddable(db, cell):
     return bool(get_meta(db, "vec:model"))
 
 
+def _apply_serving_store(cell):
+    """Bring this cell's table in the serving store up to date from its change log.
+
+    Only a table the store already holds is updated; a cell enters the store by an
+    explicit build. A failure is reported and never fails the semantic turn: queries
+    read rows newer than the store from the source meanwhile.
+    """
+    try:
+        from flex.registry import resolve_cell
+        from flex.retrieve import serving_store
+        store = resolve_cell("v256")
+        if store is None or not Path(store).is_file():
+            return None
+        table = serving_store.table_name(cell["name"])
+        with sqlite3.connect(f"file:{store}?mode=ro", uri=True) as probe:
+            if not probe.execute("SELECT 1 FROM sqlite_schema WHERE name = ?", (table,)).fetchone():
+                return None
+        # Without a change log an update would be a full build on every turn; the
+        # coverage timer refreshes such a table instead.
+        with sqlite3.connect(f"file:{cell['path']}?mode=ro", uri=True) as src:
+            if not src.execute("SELECT 1 FROM sqlite_schema WHERE name = '_vector_changes'").fetchone():
+                return None
+        return serving_store.apply(str(store), cell["path"], cell["name"])
+    except Exception as exc:
+        print(f"[lifecycle-job] {cell['name']}: serving store not updated: {exc}", file=sys.stderr)
+        return {"error": str(exc)}
+
+
 def _semantic(cell):
     from flex.admission import try_heavy_lease
     with try_heavy_lease(detail=f"lifecycle semantic:{cell['name']}") as lease:
@@ -221,6 +249,7 @@ def _semantic(cell):
                 db, batch_size=64, quiet=True, deadline=time.time() + SEMANTIC_BUDGET_S,
             )
             db.commit()
+            served = _apply_serving_store(cell)
             # Debt left after real progress: the scheduler should come back soon.
             more = embedded > 0 and db.execute(
                 "SELECT 1 FROM _raw_chunks WHERE embedding IS NULL "
@@ -238,7 +267,10 @@ def _semantic(cell):
                     db.commit()
                     run_enrichment(db, cell_type=cell.get("cell_type"))
                     db.commit()
-            return {"embedded": embedded, "more": more}
+            result = {"embedded": embedded, "more": more}
+            if served:
+                result["served"] = served
+            return result
 
 
 def execute_job(name, operation="reconcile", paths=(), *, admitted=False):

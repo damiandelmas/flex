@@ -444,19 +444,19 @@ def _verify_sample_cosine(conn, embed_doc_fn, sample_n: int = SAMPLE_VERIFY_N) -
 
 
 def _probe_vec_ops(conn, name: str | None, probe_text: str) -> tuple[bool, str]:
-    """A live `vec_ops(...)` sanity check on the TMP, registered the same way
-    `engine.build_vec_state`/`register_vec_udf` register it for real serving.
+    """A live `vec_ops(...)` sanity check on the TMP, scored by the same SQL
+    statement serving uses (over the copy's own embeddings).
     Queries with an existing chunk's own content — a healthy Nomic column
     should return that same chunk as a strong (near-1.0) top hit; a corrupt
     or wrong-space column will not."""
     try:
-        from flex import engine as _engine
+        from flex.retrieve import vec_sql
         from flex.retrieve.execute import execute as _execute
 
-        state = _engine.build_vec_state(name or "reembed-tmp", conn, time.time())
-        if state is None:
-            return False, "vec_ops probe: build_vec_state returned None"
-        _engine.register_vec_udf(conn, state)
+        # The copy is not in the serving store: score its own embeddings, by the
+        # same SQL statement serving uses.
+        if not vec_sql.register_for_cell(conn, store_path=""):
+            return False, "vec_ops probe: the copy has no usable vector space"
 
         # Legacy vec_ops form (table, raw query text) — no modifier-token DSL
         # parsing, so arbitrary chunk content is safe to embed verbatim.

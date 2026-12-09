@@ -1,6 +1,6 @@
 [project]
 name = "getflex"
-version = "0.57.0"
+version = "0.58.0"
 description = "Knowledge engine for AI agents. Compile any data source into a queryable SQLite cell with embeddings, graph intelligence, and full-text search."
 license = "MIT"
 license-files = ["LICENSE"]
@@ -33,6 +33,7 @@ dependencies = [
     "tree-sitter>=0.25,<0.26",
     "tree-sitter-javascript>=0.25,<0.26",
     "tree-sitter-typescript>=0.23,<0.24",
+    "sqlite-vec>=0.1.9,<0.2",
 ]
 
 [project.optional-dependencies]

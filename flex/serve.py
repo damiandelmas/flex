@@ -83,7 +83,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
 
     from flex.mcp_server import (
         get_server, discover_cells, get_warmup_state, warm_cells,
-        _vec_state, _known_cells, _execute_cell_query, _QUERY_SEMAPHORE,
+        _known_cells, _execute_cell_query, _QUERY_SEMAPHORE,
         _declared_limit, DEFAULT_CELL, _execute_with_notices,
     )
 
@@ -149,7 +149,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             "status": status,
             "cells": sorted(_known_cells),
             "on_disk": on_disk,
-            "vec_cached": {k: list(v['caches'].keys()) for k, v in _vec_state.items()},
+            "vec_cached": {},
             "warmup": warmup,
             "refresh": refresh,
             "watcher": watcher,
@@ -187,7 +187,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         params = payload.get("params") or None
         runtime_environ = payload.get("runtime_environ") or {}
         allowed_runtime_keys = {
-            "CODEX_THREAD_ID", "CLAUDE_SESSION_ID",
+            "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
             "FLEX_RUNTIME_SESSION_ID", "FLEX_RUNTIME_PROVIDER",
         }
         if not isinstance(cell, str) or not cell or len(cell) > 256:

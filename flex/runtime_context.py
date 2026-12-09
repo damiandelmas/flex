@@ -81,6 +81,10 @@ def resolve_runtime_seed(
         provider = cell or "codex"
         source = "CODEX_THREAD_ID"
         sid = env["CODEX_THREAD_ID"]
+    elif env.get("CLAUDE_CODE_SESSION_ID"):
+        provider = cell or "claude_code"
+        source = "CLAUDE_CODE_SESSION_ID"
+        sid = env["CLAUDE_CODE_SESSION_ID"]
     elif env.get("CLAUDE_SESSION_ID"):
         provider = cell or "claude_code"
         source = "CLAUDE_SESSION_ID"
@@ -97,7 +101,8 @@ def resolve_runtime_seed(
         }:
             raise ValueError(
                 "no current coding-agent session in the runtime environment "
-                "(expected CODEX_THREAD_ID, CLAUDE_SESSION_ID, PI_SESSION_ID, "
+                "(expected CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, CLAUDE_SESSION_ID, "
+                "PI_SESSION_ID, "
                 "or a Flex runtime binding)"
             )
         provider = cell or (
