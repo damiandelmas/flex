@@ -306,9 +306,14 @@ def _query_embedder_for(tag: str | None, serve_dim: int | None = None):
             raise RuntimeError(
                 f"vec:model={tag!r} requires missing model {_NOMIC_FP32_MODEL_PATH}")
         emb = _get_nomic_fp32_embedder()
-        embed_query = lambda text, **kw: _encode_with_owner(
-            'nomic-fp32', emb, text,
-            prefix='search_query: ', matryoshka_dim=dim, **kw)
+        from flex.retrieve import question
+        if question.available():
+            # Questions: sqlite-ai, as on every other door (same model, same space).
+            embed_query = lambda text, **kw: question.embed(text, dim)
+        else:
+            embed_query = lambda text, **kw: _encode_with_owner(
+                'nomic-fp32', emb, text,
+                prefix='search_query: ', matryoshka_dim=dim, **kw)
         embed_doc = lambda text, **kw: _encode_with_owner(
             'nomic-fp32', emb, text,
             prefix='search_document: ', matryoshka_dim=dim, **kw)

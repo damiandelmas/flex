@@ -16,7 +16,9 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -38,6 +40,8 @@ from flex.runtime_context import (
     environment_from_request_metadata,
     resolve_runtime_seed,
 )
+from flex import mcp_core as mcp_core_module
+from flex import registry as registry_module
 from flex.registry import (
     resolve_cell as registry_resolve,
     discover_cells as registry_discover,
@@ -829,6 +833,100 @@ def _query_needs_vectors(
     )
 
 
+# The flex tool is flexSQL: a query that uses none of the engine's own forms is handed to the pinned
+# launcher and answered by it, so this door and the `flexsql` command give the same answers (file
+# functions, presets, orient, SQLite version). The forms only the engine can run keep its own path
+# until flexSQL compiles them: keyword(), vec_ops(), self(), doc_mount(), any form an installed module
+# registers as a query prefix, a leading ATTACH prelude (registered cell names) and the Ledger's tracked
+# writes. A query the launcher answers with "no such function" or "no such table" runs on the engine
+# instead. The door stays read-only.
+_ENGINE_FORMS = re.compile(r"\b(?:keyword|vec_ops|self|doc_mount)\s*\(", re.IGNORECASE)
+_LAUNCHER_LACKS = re.compile(r"no such (?:function|table)", re.IGNORECASE)
+
+
+def _uses_engine_form(sql: str) -> bool:
+    """A form only the engine runs: a built-in one, or a call-style prefix an installed module registered."""
+    return bool(_ENGINE_FORMS.search(sql)) or any(
+        prefix in sql.lower() for prefix in mcp_core_module._QUERY_PREFIXES)
+_FLEXSQL_LAUNCHER = Path(
+    os.environ.get("FLEX_FLEXSQL_LAUNCHER", "")
+    or Path(__file__).resolve().parents[1] / "flexsql" / "sqlite3")
+
+
+def _query_needs_engine(db: sqlite3.Connection, query: str) -> bool:
+    """Whether the query uses a form that only the engine can run (its text, or its preset's)."""
+    sql = query.strip().lstrip("!").lstrip()
+    if re.match(r"(?is)\s*(?:--[^\n]*\n\s*)*ATTACH\b", sql) or _uses_engine_form(sql):
+        return True
+    if not sql.startswith("@"):
+        return False
+    name = sql[1:].split(None, 1)[0].lower() if len(sql) > 1 else ""
+    try:
+        rows = db.execute("SELECT sql FROM _presets WHERE lower(name) = ?", (name,)).fetchall()
+    except sqlite3.Error:
+        return True
+    return any(_uses_engine_form(str(row[0] or "")) for row in rows)
+
+
+def _sql_literal(value) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _flexsql_result(stdout: str) -> str:
+    """The launcher's -json output in the engine's result shape: rows, or one block per preset query."""
+    text = stdout.strip()
+    if not text:
+        return "[]"
+    if not text.startswith("-- "):
+        return text
+    blocks, name, body = [], None, []
+    for line in text.splitlines():
+        if line.startswith("-- "):
+            if name is not None:
+                blocks.append((name, "\n".join(body)))
+            name, body = line[3:].strip(), []
+        else:
+            body.append(line)
+    if name is not None:
+        blocks.append((name, "\n".join(body)))
+
+    def rows(block: str):
+        try:
+            return json.loads(block) if block.strip() else []
+        except json.JSONDecodeError:
+            return block
+    return json.dumps([{"query": n, "results": rows(b)} for n, b in blocks], indent=2)
+
+
+def _flexsql_query(cell: str, query: str, params: dict | None) -> str | None:
+    """Run the query through `flexsql -readonly -json <cell>`; None when the launcher is not here."""
+    if not _FLEXSQL_LAUNCHER.is_file():
+        return None
+    sql = query.strip().lstrip("!").lstrip()
+    setup = ""
+    if params:
+        if sql.startswith("@"):
+            sql += "".join(f" {k}={v}" for k, v in params.items())
+        else:
+            setup = "".join(f".parameter set :{k} {_sql_literal(v)}\n" for k, v in params.items())
+    try:
+        done = subprocess.run(
+            [str(_FLEXSQL_LAUNCHER), "-readonly", "-json", cell],
+            input=setup + sql, capture_output=True, text=True, timeout=_QUERY_TIMEOUT_S,
+            env={**os.environ, "FLEXSQL_REGISTRY": str(registry_module.REGISTRY_DB)})
+    except subprocess.TimeoutExpired:
+        return json.dumps({"error": f"Query timed out after {_QUERY_TIMEOUT_S}s"})
+    if done.returncode != 0:
+        return json.dumps({"error": (done.stdout + "\n" + done.stderr).strip() or f"flexsql exited with {done.returncode}"})
+    return _flexsql_result(done.stdout)
+
+
 def _refuse_oversized_result(result: str) -> str | None:
     """The refusal for a result over FLEX_RESULT_MAX_BYTES, else None.
 
@@ -1038,6 +1136,15 @@ def _execute_cell_query(
         if db is None:
             return _unknown_cell_result(cell)
         if not _query_needs_vectors(db, query, cell=cell):
+            if not _query_needs_engine(db, query):
+                started = time.monotonic()
+                answered = _flexsql_query(cell, query, params)
+                if answered is not None and not (
+                    answered.startswith('{"error"') and _LAUNCHER_LACKS.search(answered)
+                ):
+                    answered = _refuse_oversized_result(answered) or answered
+                    _log_query(cell, query, answered, (time.monotonic() - started) * 1000)
+                    return answered
             return _execute_open_cell_query(
                 cell, query, db, runtime_environ=runtime_environ,
                 params=params,

@@ -285,7 +285,14 @@ def query_uses_vec_ops(sql: str) -> bool:
 # whose materializer does so declares its form here; the query path then warms
 # the cell's cache for it and refreshes that cache when the cell has moved on,
 # exactly as it does for vec_ops().
-_VECTOR_FORMS: set[str] = set()
+# The adopted extensions' own functions are vector forms too: a query that embeds
+# a question with sqlite-ai or scores with sqlite-vec gets the same connection
+# setup as vec_ops(), so the same SQL runs on the engine as on the flexSQL shell.
+_VECTOR_FORMS: set[str] = {
+    "llm_embed_generate",
+    "vec_distance_l2", "vec_distance_cosine", "vec_distance_l1", "vec_distance_hamming",
+    "vec_normalize", "vec_slice", "vec_add", "vec_sub", "vec_quantize_int8", "vec_f32",
+}
 
 
 def declare_vector_form(name: str) -> None:

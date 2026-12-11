@@ -573,4 +573,7 @@ def register_for_cell(conn, store_path: str | None = None) -> bool:
     if not embed_query:
         return False
     register_vec_ops_sql(conn, table, embed_query, _read_vec_config(conn), embed_doc_fn=embed_doc)
+    from flex.retrieve import question
+    if question.available():
+        question.register(conn)
     return True

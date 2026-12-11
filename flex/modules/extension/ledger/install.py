@@ -16,7 +16,7 @@ from flex.registry import CELLS_DIR, register_cell, resolve_cell
 LEDGER_CELL = "ledger"
 EXT_DIR = Path(__file__).resolve().parent
 SCHEMA = EXT_DIR / "schema.sql"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -68,6 +68,12 @@ def _validate_schema(conn: sqlite3.Connection) -> None:
     for table in ("_edges_annotation_target", "annotation_revisions", "annotations", "annotation_history"):
         if "target_end_chunk_id" not in _columns(conn, table):
             raise RuntimeError(f"Ledger range endpoint is missing from {table}")
+    for table in ("_edges_annotation_target", "annotations"):
+        missing_where = {"target_source_id", "target_time"} - _columns(conn, table)
+        if missing_where:
+            raise RuntimeError(f"Ledger target location is missing from {table}: " + ", ".join(sorted(missing_where)))
+    if "ledger_notes" not in present:
+        raise RuntimeError("Ledger schema is incomplete: ledger_notes")
     required_triggers = {
         "annotations_insert", "annotations_update", "annotations_delete",
     }
@@ -120,6 +126,7 @@ def schema_migration_sql(conn: sqlite3.Connection) -> str:
         "DROP TRIGGER IF EXISTS annotations_insert",
         "DROP TRIGGER IF EXISTS annotations_update",
         "DROP TRIGGER IF EXISTS annotations_delete",
+        "DROP VIEW IF EXISTS ledger_notes",
         "DROP VIEW IF EXISTS annotation_history",
         "DROP VIEW IF EXISTS annotations",
     ]
@@ -139,6 +146,16 @@ def schema_migration_sql(conn: sqlite3.Connection) -> str:
         statements.append(range_target_migration_sql())
     if _table_exists(conn, "annotation_revisions") and "target_end_chunk_id" not in _columns(conn, "annotation_revisions"):
         statements.append("ALTER TABLE annotation_revisions ADD COLUMN target_end_chunk_id TEXT")
+    if _table_exists(conn, "_edges_annotation_target"):
+        # The range migration above rebuilds the table without these two columns, so add after it.
+        target_columns = _columns(conn, "_edges_annotation_target")
+        rebuilt = "target_end_chunk_id" not in target_columns
+        for column, kind in (("target_source_id", "TEXT"), ("target_time", "INTEGER")):
+            if rebuilt or column not in target_columns:
+                statements.append(f"ALTER TABLE _edges_annotation_target ADD COLUMN {column} {kind}")
+    if existing:
+        # updated_at is Unix seconds; one old row was written in milliseconds.
+        statements.append("UPDATE _types_annotation SET updated_at = updated_at / 1000 WHERE updated_at > 100000000000")
     # Distinguish trigger END from transaction control for a wrapper that manages transactions.
     statements.append(SCHEMA.read_text().replace("\nEND;", "\n-- Close trigger body, not a transaction.\nEND;"))
     statements.extend([
@@ -146,8 +163,8 @@ def schema_migration_sql(conn: sqlite3.Connection) -> str:
         "INSERT OR REPLACE INTO _meta(key,value) VALUES "
         "('cell_type','ledger'),"
         "('description','Annotations referencing objects in other Flex cells.'),"
-        "('schema','ledger.v7'),"
-        "('ledger_schema_version','7'),"
+        "('schema','ledger.v8'),"
+        "('ledger_schema_version','8'),"
         "('embed','false'),"
         "('lifecycle','authored')",
     ])
@@ -246,7 +263,7 @@ def install() -> dict:
         return {
             "cell": LEDGER_CELL,
             "path": str(ledger_path()),
-            "schema": "ledger.v7",
+            "schema": "ledger.v8",
             "presets": [p.stem for p in sorted((EXT_DIR / "stock" / "presets").glob("*.sql"))],
         }
     finally:

@@ -41,7 +41,11 @@ CREATE TABLE IF NOT EXISTS _edges_annotation_target (
     target_end_chunk_id TEXT CHECK (
         target_end_chunk_id IS NULL OR
         (length(target_end_chunk_id) > 0 AND target_end_chunk_id <> target_chunk_id)
-    )
+    ),
+    -- Where the target sits, filled from the target cell (flex.modules.extension.ledger.targets):
+    -- its session and the time of the message the note is about (Unix seconds).
+    target_source_id TEXT,
+    target_time INTEGER
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS annotation_exact_target
@@ -51,6 +55,10 @@ CREATE INDEX IF NOT EXISTS annotation_target_cell
     ON _edges_annotation_target(target_cell_id);
 CREATE INDEX IF NOT EXISTS annotation_target_chunk
     ON _edges_annotation_target(target_chunk_id);
+CREATE INDEX IF NOT EXISTS annotation_target_time
+    ON _edges_annotation_target(target_time);
+CREATE INDEX IF NOT EXISTS annotation_target_source
+    ON _edges_annotation_target(target_source_id, target_time);
 CREATE INDEX IF NOT EXISTS annotation_wing ON _types_annotation(wing);
 CREATE INDEX IF NOT EXISTS annotation_hall ON _types_annotation(hall);
 CREATE INDEX IF NOT EXISTS annotation_room ON _types_annotation(room);
@@ -123,10 +131,33 @@ SELECT
         WHERE r.annotation_id = c.id
     ), 1) AS current_revision,
     t.metadata,
-    e.target_end_chunk_id
+    e.target_end_chunk_id,
+    e.target_source_id,
+    e.target_time
 FROM _raw_chunks c
 JOIN _types_annotation t ON t.chunk_id = c.id
 JOIN _edges_annotation_target e ON e.chunk_id = c.id;
+
+-- The way to read notes: by when the work happened, with the session as a column.
+-- written_at is when the note was written; it is not the default order of anything.
+-- A note not yet resolved against its target cell (target_time NULL) is placed at its write time.
+CREATE VIEW IF NOT EXISTS ledger_notes AS
+SELECT
+    a.annotation_id,
+    a.target_cell_id AS cell_id,
+    a.target_source_id AS session_id,
+    a.target_chunk_id,
+    a.target_end_chunk_id,
+    CASE WHEN a.target_end_chunk_id IS NULL THEN 'note' ELSE 'range' END AS kind,
+    COALESCE(a.target_time, a.created_at) AS message_ts,
+    datetime(COALESCE(a.target_time, a.created_at), 'unixepoch') AS message_time,
+    a.target_time IS NOT NULL AS time_resolved,
+    a.note,
+    a.hall,
+    a.weight,
+    a.author_session_id,
+    a.updated_at AS written_at
+FROM annotations a;
 
 CREATE VIEW IF NOT EXISTS annotation_history AS
 SELECT
@@ -213,7 +244,8 @@ INSTEAD OF INSERT ON annotations BEGIN
         NEW.metadata
     );
     INSERT INTO _edges_annotation_target(
-        chunk_id, target_cell_id, target_chunk_id, target_end_chunk_id
+        chunk_id, target_cell_id, target_chunk_id, target_end_chunk_id,
+        target_source_id, target_time
     ) VALUES (
         COALESCE(NEW.annotation_id,
             (SELECT r.annotation_id FROM annotation_revisions r
@@ -223,7 +255,9 @@ INSTEAD OF INSERT ON annotations BEGIN
             json_array(NEW.target_cell_id, NEW.target_chunk_id, NEW.target_end_chunk_id)),
         NEW.target_cell_id,
         NEW.target_chunk_id,
-        NEW.target_end_chunk_id
+        NEW.target_end_chunk_id,
+        NEW.target_source_id,
+        NEW.target_time
     );
 END;
 

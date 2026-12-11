@@ -1,0 +1,1122 @@
+#!/usr/bin/env python3
+"""Canonical flexSQL shell: path/alias reads and tracked physical writes."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+from urllib.parse import unquote, urlsplit
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from typing import NamedTuple
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+FLEX_HOME = Path(os.environ.get("FLEX_HOME", "") or Path.home() / ".flex")
+
+
+def _default_shell() -> Path:
+    """The pinned SQLite shell: flexsql/bin/sqlite3 (what fetch-binaries.sh installs), else the legacy user-level copy."""
+    for candidate in (ROOT / "bin" / "sqlite3", Path.home() / ".local/share/flex-sqlite-3.53.4/sqlite3"):
+        if candidate.is_file():
+            return candidate
+    return ROOT / "bin" / "sqlite3"
+
+
+SQLITE = Path(os.environ.get("FLEXSQLITE_BIN") or _default_shell())
+EXTENSIONS = Path(os.environ.get("FLEXSQLITE_EXTENSIONS", str(ROOT / "extensions")))
+REGISTRY = Path(os.environ.get("FLEXSQL_REGISTRY") or FLEX_HOME / "registry.db")
+HISTORY = Path(os.environ.get("FLEXSQL_HISTORY_DB") or FLEX_HOME / "cells" / "history.db")
+HISTORY_NAME = "history"
+SCHEMA_VERSION = "flexsql-history/v1"
+SCHEMA_QUERY = "SELECT type,name,tbl_name,coalesce(sql,'') AS sql FROM main.sqlite_schema ORDER BY type,name"
+TRANSACTION_CONTROL = re.compile(
+    r"(?:^|;)\s*(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b", re.IGNORECASE
+)
+WRITE_STATEMENT = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|REINDEX)\b", re.IGNORECASE
+)
+# SQLite's own refusal on a -readonly connection.
+READONLY_REFUSAL = "attempt to write a readonly database"
+SCHEMA_ERROR = re.compile(r"no such (?:table|column)", re.IGNORECASE)
+SCHEMA_HINT = (
+    "flexSQL: inspect the schema first: SELECT type,name FROM sqlite_schema ORDER BY 1,2; "
+    "then SELECT * FROM pragma_table_xinfo('<table>');"
+)
+UNSAFE_OPTIONS = {"-cmd", "-init", "-deserialize", "-nonce", "-unsafe-testing"}
+OPTIONS_WITH_ARGUMENT = {
+    "-cmd", "-init", "-separator", "-newline", "-nullvalue", "-vfs",
+    "-lookaside", "-heap", "-maxsize", "-deserialize", "-nonce", "-databases", "-post",
+}
+# Post-selection: computation SQL cannot express, run over the rows a read
+# returned (compute/). Currently MMR: -post 'mmr lambda=0.7 k=10'.
+COMPUTE = ROOT / "compute"
+# Database scope: the registered names a call may touch. Set by FLEXSQL_DATABASES
+# or the -databases option (comma-separated); when both are given, the option can
+# only narrow the environment's scope.
+SCOPE_ENV = "FLEXSQL_DATABASES"
+# In-SQL embedding (sqlite-ai's llm_embed_generate). The launcher loads the pinned
+# Nomic model only when the SQL asks for an embedding, because loading it costs
+# about 550 MB and 0.1 s per process.
+EMBED_MODEL = Path(os.environ.get("FLEXSQL_EMBED_MODEL", str(ROOT / "models" / "nomic-embed-text-v1.5.f32.gguf")))
+EMBED_CALL = re.compile(r"\bllm_embed_generate\s*\(", re.IGNORECASE)
+# sqlite-ai functions; in a scoped call only embedding with the launcher's model is
+# allowed, since the others can load or read files.
+AI_FUNCTION = re.compile(r"\b(?:llm|audio)_\w+", re.IGNORECASE)
+SCOPED_AI_ALLOWED = {"llm_embed_generate"}
+STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+# SQLite's -safe mode blocks ATTACH, readfile() and file dot-commands but not the
+# shell's file-reading table functions, and eval() could assemble them at runtime.
+SCOPED_READ_REFUSE = re.compile(r"fsdir|zipfile|sqlar|\beval\s*\(", re.IGNORECASE)
+# The tracked write script cannot run under -safe, so a scoped write is checked
+# for every way SQL could reach another file.
+SCOPED_WRITE_REFUSE = re.compile(
+    r"fsdir|zipfile|sqlar|readfile|writefile|load_extension|fts3_tokenizer"
+    r"|\beval\s*\(|\bedit\s*\(|\b(?:ATTACH|DETACH|VACUUM)\b",
+    re.IGNORECASE,
+)
+
+
+# Installed modules may extend this launcher. A module folder under
+# $FLEX_HOME/modules that ships flexsql.py, with PATTERN (a regular expression)
+# and expand(sql, context) returning (sql, attach arguments), rewrites each
+# statement PATTERN matches, after presets and before the scope checks, so the
+# rewritten statement is checked like typed SQL. The launcher holds no knowledge
+# of what a module adds; a module finds the flex engine beside this folder on
+# its path.
+FLEX_HOME = Path(os.environ.get("FLEX_HOME", Path.home() / ".flex"))
+MODULES = FLEX_HOME / "modules"
+ENGINE_ROOT = ROOT.parent
+MODULE_HINT_ERROR = re.compile(r"syntax error|no such (?:table|function)", re.IGNORECASE)
+
+
+class ResolvedTarget(NamedTuple):
+    kind: str
+    database: Path | str | None
+    identity: str | None
+    name: str
+    setup_sql: str | None
+
+
+def sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def actor_session() -> str:
+    for name in ("FLEXSQL_ACTOR_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"):
+        if os.environ.get(name):
+            return os.environ[name]
+    return "unknown"
+
+
+def has_vector_metadata(database: Path | str) -> bool:
+    if str(database) == ":memory:":
+        return False
+    path = Path(database)
+    if not path.is_file():
+        return False
+    try:
+        connection = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+        try:
+            return connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqliteai_vector'"
+            ).fetchone() is not None
+        finally:
+            connection.close()
+    except sqlite3.DatabaseError:
+        return False
+
+
+def extension_args(database: Path | str) -> list[str]:
+    if not EXTENSIONS.is_dir():
+        return []
+    args: list[str] = []
+    for extension in sorted(EXTENSIONS.glob("*.so")):
+        if extension.name == "vector.so" and not has_vector_metadata(database):
+            continue
+        args.extend(("-cmd", f".load {extension}"))
+    return args
+
+
+def die_with_parent() -> None:
+    """In the SQLite child: ask Linux to kill it if the launcher dies.
+
+    A caller that times out and kills the launcher would otherwise leave the
+    SQLite process running unattended; abandoned 30 s replays once left 28 of
+    them burning a core each for over an hour.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, int(signal.SIGKILL))  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+def run_shell(
+    database: Path | str,
+    script: str,
+    options: list[str] | None = None,
+    *,
+    readonly: bool = False,
+    setup: list[str] | None = None,
+    safe: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    # setup holds trusted launcher -cmd arguments; they run before -safe engages.
+    command = [str(SQLITE), *extension_args(database), *(setup or []), *(options or [])]
+    if readonly and "-readonly" not in (options or []):
+        command.append("-readonly")
+    if safe:
+        command.append("-safe")
+    return subprocess.run(
+        [*command, "-batch", str(database)],
+        input=script,
+        text=True,
+        capture_output=True,
+        preexec_fn=die_with_parent,
+    )
+
+
+def emit(result: subprocess.CompletedProcess[str]) -> int:
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, file=sys.stderr, end="")
+        if SCHEMA_ERROR.search(result.stderr):
+            print(SCHEMA_HINT, file=sys.stderr)
+        if MODULE_HINT_ERROR.search(result.stderr):
+            found = ", ".join(path.parent.name for path in module_extensions()) or "none"
+            print(f"flexSQL: forms beyond SQL come from installed modules' launcher extensions "
+                  f"in {MODULES} (installed: {found}).", file=sys.stderr)
+    return result.returncode
+
+
+def checkpoint_database(database: Path) -> None:
+    result = run_shell(
+        database,
+        ".bail on\n.timeout 30000\n.mode json\nPRAGMA wal_checkpoint(TRUNCATE);\n",
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "failed to checkpoint target database")
+    try:
+        payload = json.loads(result.stdout or "[]")
+        values = list(payload[-1].values())
+        busy = int(values[0])
+    except (IndexError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise RuntimeError("invalid SQLite checkpoint result") from error
+    if busy:
+        raise RuntimeError("target database checkpoint remained busy")
+
+
+def passthrough(
+    argv: list[str],
+    *,
+    readonly: bool,
+    database: Path | str = ":memory:",
+) -> int:
+    command = [str(SQLITE), *extension_args(database)]
+    if readonly and "-readonly" not in argv:
+        command.append("-readonly")
+    return subprocess.call([*command, *argv], preexec_fn=die_with_parent)
+
+
+def history_ready() -> bool:
+    if not HISTORY.is_file() or not REGISTRY.is_file():
+        return False
+    try:
+        history = sqlite3.connect(f"file:{HISTORY.resolve()}?mode=ro", uri=True)
+        try:
+            relations = {
+                row[0]
+                for row in history.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            version = history.execute(
+                "SELECT value FROM _metadata WHERE key='schema_version'"
+            ).fetchone()
+        finally:
+            history.close()
+        if not {"_metadata", "changesets", "heads"}.issubset(relations):
+            return False
+        if version != (SCHEMA_VERSION,):
+            return False
+        registry = sqlite3.connect(f"file:{REGISTRY.resolve()}?mode=ro", uri=True)
+        try:
+            row = registry.execute(
+                "SELECT path,active FROM cells WHERE name=?", (HISTORY_NAME,)
+            ).fetchone()
+        finally:
+            registry.close()
+        return bool(row and int(row[1]) == 1 and Path(row[0]).resolve() == HISTORY.resolve())
+    except (OSError, sqlite3.DatabaseError):
+        return False
+
+
+def ensure_history() -> None:
+    if history_ready():
+        return
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    script = """.bail on
+PRAGMA journal_mode=DELETE;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS _metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+INSERT INTO _metadata VALUES('schema_version','flexsql-history/v1')
+ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+CREATE TABLE IF NOT EXISTS changesets(
+  changeset_id TEXT PRIMARY KEY,
+  cell_id TEXT NOT NULL,
+  parent_id TEXT,
+  committed_at INTEGER NOT NULL,
+  actor_session TEXT NOT NULL,
+  sql_text TEXT NOT NULL,
+  schema_before TEXT NOT NULL,
+  schema_after TEXT NOT NULL,
+  changeset_blob BLOB NOT NULL,
+  resulting_digest TEXT,
+  FOREIGN KEY(parent_id) REFERENCES changesets(changeset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_changesets_cell_time ON changesets(cell_id,committed_at,changeset_id);
+CREATE TABLE IF NOT EXISTS heads(
+  cell_id TEXT PRIMARY KEY,
+  changeset_id TEXT NOT NULL,
+  FOREIGN KEY(changeset_id) REFERENCES changesets(changeset_id)
+);
+"""
+    result = run_shell(HISTORY, script)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "failed to initialize history cell")
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    cell_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"flex:cell:{HISTORY_NAME}:{HISTORY}"))
+    connection = sqlite3.connect(REGISTRY)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute("SELECT id,path FROM cells WHERE name=?", (HISTORY_NAME,)).fetchone()
+        if existing and Path(existing[1]) != HISTORY:
+            raise RuntimeError(f"registry name 'history' already points to {existing[1]}")
+        if existing:
+            connection.execute(
+                "UPDATE cells SET id=coalesce(id,?),cell_type='history',description=?,updated_at=?,"
+                "lifecycle='mutable',active=1,origin='flexsql' WHERE name='history'",
+                (cell_id, "Automatic SQLite Session changesets for physical databases", now),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO cells(name,path,cell_type,description,created_at,updated_at,id,lifecycle,active,origin) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    HISTORY_NAME,
+                    str(HISTORY),
+                    "history",
+                    "Automatic SQLite Session changesets for physical databases",
+                    now,
+                    now,
+                    cell_id,
+                    "mutable",
+                    1,
+                    "flexsql",
+                ),
+            )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def resolve_registered_path(database: Path) -> tuple[str, str] | None:
+    if not REGISTRY.is_file() or not database.exists():
+        return None
+    resolved = database.resolve()
+    connection = sqlite3.connect(f"file:{REGISTRY}?mode=ro", uri=True)
+    try:
+        rows = connection.execute("SELECT coalesce(id,name),name,path FROM cells WHERE active=1").fetchall()
+    finally:
+        connection.close()
+    for cell_id, name, path in rows:
+        try:
+            if Path(path).resolve() == resolved:
+                return str(cell_id), str(name)
+        except OSError:
+            continue
+    return None
+
+
+def sqlite_file_uri_path(value: str) -> Path | None:
+    parsed = urlsplit(value)
+    if parsed.scheme != "file":
+        return None
+    if parsed.netloc not in ("", "localhost"):
+        raise RuntimeError(f"unsupported SQLite file URI host: {value}")
+    return Path(unquote(parsed.path)).expanduser()
+
+
+def resolve_target(value: str) -> ResolvedTarget:
+    if value == ":memory:":
+        return ResolvedTarget("database", Path(value), "memory", value, None)
+
+    uri_path = sqlite_file_uri_path(value)
+    if uri_path is not None:
+        if not uri_path.is_file():
+            raise RuntimeError(f"database URI points to a missing path: {value}")
+        database = uri_path.resolve()
+        registered = resolve_registered_path(database)
+        identity = registered[0] if registered else str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"flex:database:{database}")
+        )
+        name = registered[1] if registered else str(database)
+        # Keep the original URI so SQLite receives immutable/mode query parameters.
+        return ResolvedTarget("database", value, identity, name, None)
+
+    candidate = Path(value).expanduser()
+    if candidate.is_file():
+        database = candidate.resolve()
+        registered = resolve_registered_path(database)
+        identity = registered[0] if registered else str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"flex:database:{database}")
+        )
+        name = registered[1] if registered else str(database)
+        return ResolvedTarget("database", database, identity, name, None)
+
+    if not REGISTRY.is_file():
+        raise RuntimeError(f"database path does not exist and registry is unavailable: {value}")
+    connection = sqlite3.connect(f"file:{REGISTRY.resolve()}?mode=ro", uri=True)
+    try:
+        cell = connection.execute(
+            "SELECT coalesce(id,name),name,path,active FROM cells WHERE name=?",
+            (value,),
+        ).fetchone()
+        has_presets = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_presets'"
+        ).fetchone()
+        preset = (
+            connection.execute("SELECT sql FROM _presets WHERE name=?", (value,)).fetchone()
+            if has_presets
+            else None
+        )
+    finally:
+        connection.close()
+
+    if cell and preset:
+        raise RuntimeError(f"alias is defined as both a database and setup SQL: {value}")
+    if cell:
+        # An empty active counts as active, as the engine reads it (COALESCE(active, 1)).
+        if cell[3] is not None and not int(cell[3]):
+            raise RuntimeError(f"database alias is inactive: {value}")
+        database = Path(cell[2]).expanduser()
+        if not database.is_file():
+            raise RuntimeError(f"database alias points to a missing path: {value}")
+        return ResolvedTarget("database", database.resolve(), str(cell[0]), str(cell[1]), None)
+    if preset:
+        return ResolvedTarget("setup", None, None, value, str(preset[0]))
+
+    if candidate.is_absolute() or "/" in value:
+        raise RuntimeError(f"database path does not exist: {value}")
+    raise RuntimeError(unknown_alias_message(value))
+
+
+def unknown_alias_message(value: str) -> str:
+    names: list[str] = []
+    try:
+        connection = sqlite3.connect(f"file:{REGISTRY.resolve()}?mode=ro", uri=True)
+        try:
+            names = [row[0] for row in connection.execute("SELECT name FROM cells WHERE active=1")]
+        finally:
+            connection.close()
+    except sqlite3.DatabaseError:
+        pass
+    close = difflib.get_close_matches(value, names, n=5, cutoff=0.6)
+    message = f"unknown database alias: {value}"
+    if close:
+        message += f"; did you mean: {', '.join(close)}"
+    return (
+        message
+        + f"; list names with: flexsql {REGISTRY} "
+        + "\"SELECT name,description FROM cells WHERE active=1 ORDER BY name;\""
+    )
+
+
+def take_scope(options: list[str]) -> tuple[list[str], set[str] | None]:
+    """Remove -databases from the shell options and return the effective scope."""
+    remaining: list[str] = []
+    requested: set[str] | None = None
+    index = 0
+    while index < len(options):
+        if options[index] == "-databases":
+            requested = {name.strip() for name in options[index + 1].split(",") if name.strip()}
+            index += 2
+            continue
+        remaining.append(options[index])
+        index += 1
+    environment = os.environ.get(SCOPE_ENV)
+    scope = {name.strip() for name in environment.split(",") if name.strip()} if environment else None
+    if requested is not None:
+        scope = requested if scope is None else scope & requested
+    return remaining, scope
+
+
+def registry_rows() -> list[tuple[str, str, int]]:
+    connection = sqlite3.connect(f"file:{REGISTRY.resolve()}?mode=ro", uri=True)
+    try:
+        return [(str(n), str(p), 1 if a is None else int(a)) for n, p, a in connection.execute("SELECT name,path,active FROM cells")]
+    finally:
+        connection.close()
+
+
+def target_name(target: ResolvedTarget) -> str | None:
+    """The registered name a target resolves to, or None for an unregistered path."""
+    if target.kind == "setup" or str(target.database) == ":memory:":
+        return target.name
+    database = target.database
+    path = sqlite_file_uri_path(database) if isinstance(database, str) else database
+    registered = resolve_registered_path(Path(path)) if path is not None else None
+    return registered[1] if registered else None
+
+
+def check_scope(target: ResolvedTarget, scope: set[str]) -> None:
+    name = target_name(target)
+    if name == ":memory:" or name in scope:
+        return
+    allowed = ", ".join(sorted(scope)) or "(none)"
+    shown = name or str(target.database)
+    raise RuntimeError(f"database '{shown}' is outside this call's scope; allowed: {allowed}")
+
+
+def scope_attach_args(scope: set[str], target: ResolvedTarget) -> list[str]:
+    """Attach every other active in-scope database read-only under its registered name."""
+    own = target_name(target)
+    args: list[str] = []
+    for name, path, active in registry_rows():
+        if name in scope and name != own and active and Path(path).is_file():
+            uri = Path(path).resolve().as_uri() + "?mode=ro"
+            alias = '"' + name.replace('"', '""') + '"'
+            args.extend(("-cmd", f"ATTACH {sql_literal(uri)} AS {alias};"))
+    return args
+
+
+def refuse_scoped_sql(sql: str, pattern: re.Pattern[str]) -> None:
+    code = STRING_LITERAL.sub("''", sql)
+    found = pattern.search(code)
+    if not found:
+        found = next(
+            (m for m in AI_FUNCTION.finditer(code) if m.group(0).lower() not in SCOPED_AI_ALLOWED),
+            None,
+        )
+    if found:
+        raise RuntimeError(
+            f"'{found.group(0).strip()}' is unavailable in a scoped call: it could reach "
+            "a database or file outside the scope"
+        )
+
+
+def embed_args(sql: str) -> list[str]:
+    """Load the pinned embedding model, silently, when the SQL calls llm_embed_generate."""
+    if not EMBED_CALL.search(STRING_LITERAL.sub("''", sql)):
+        return []
+    if not EMBED_MODEL.is_file():
+        raise RuntimeError(f"llm_embed_generate needs the pinned model, which is missing: {EMBED_MODEL}")
+    return [
+        "-cmd", ".output /dev/null",
+        "-cmd", f"SELECT llm_model_load({sql_literal(str(EMBED_MODEL))},'gpu_layers=0');",
+        "-cmd", "SELECT llm_context_create_embedding('embedding_type=FLOAT32');",
+        "-cmd", ".output stdout",
+    ]
+
+
+def schema_names(database: Path | str) -> set[str]:
+    """The names in a database's schema, read by the pinned SQLite shell."""
+    result = subprocess.run(
+        [str(SQLITE), "-readonly", "-json", str(database), "SELECT name FROM sqlite_schema;"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"cannot read the schema of {database}")
+    return {row["name"] for row in json.loads(result.stdout or "[]")}
+
+
+def _has_column(database: Path, table: str, column: str) -> bool:
+    result = subprocess.run(
+        [str(SQLITE), "-readonly", str(database), f"SELECT count(*) FROM pragma_table_info('{table}') WHERE name='{column}';"],
+        capture_output=True, text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "1"
+
+
+def module_extensions() -> list[Path]:
+    """The launcher extensions installed modules ship."""
+    return sorted(MODULES.glob("*/flexsql.py")) if MODULES.is_dir() else []
+
+
+def _load_extension(path: Path):
+    import importlib.util  # noqa: PLC0415
+    spec = importlib.util.spec_from_file_location(f"flexsql_extension_{path.parent.name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def expand_modules(target: ResolvedTarget, sql: str, scope: set[str] | None) -> tuple[str, list[str]]:
+    """Let each installed module's extension rewrite a statement its PATTERN matches."""
+    attach: list[str] = []
+    for path in module_extensions():
+        extension = _load_extension(path)
+        if not re.search(extension.PATTERN, sql, re.IGNORECASE):
+            continue
+        if (ENGINE_ROOT / "flex").is_dir() and str(ENGINE_ROOT) not in sys.path:
+            sys.path.insert(0, str(ENGINE_ROOT))
+        database = target.database
+        context = types.SimpleNamespace(
+            target=target,
+            kind=target.kind,
+            name=target_name(target),
+            database=sqlite_file_uri_path(database) if isinstance(database, str) else database,
+            scope=scope,
+            registry_rows=registry_rows,
+            schema_names=schema_names,
+            has_column=_has_column,
+            literal=sql_literal,
+        )
+        sql, extra = extension.expand(sql, context)
+        attach.extend(extra)
+    return sql, attach
+
+
+PRESET_ANNOTATION = re.compile(r"--\s*@(\w+):\s*(.+)")
+PRESET_DEFAULT = re.compile(r"(\w+)\s*\(default:\s*(.+?)\)")
+PRESET_LIST_SQL = "SELECT name, description, params FROM _presets ORDER BY name;"
+
+
+def is_preset_call(sql: str) -> bool:
+    return sql.lstrip().startswith("@")
+
+
+def parse_preset_call(sql: str) -> tuple[str, dict[str, str]]:
+    """'@story session=abc limit=5' -> ('story', {'session': 'abc', 'limit': '5'})."""
+    tokens = shlex.split(sql.strip())
+    name = tokens[0][1:]
+    values: dict[str, str] = {}
+    for token in tokens[1:]:
+        key, sep, value = token.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z_]\w*", key):
+            raise RuntimeError(f"preset arguments are key=value pairs; got {token!r}")
+        values[key] = value
+    return name, values
+
+
+def parse_preset(text: str, params_column: str) -> dict:
+    """The engine's preset contract (flex/retrieve/presets.py): annotations,
+    `name (default: value)` defaults, and @multi '-- @query:' sections."""
+    preset = {"description": "", "params": "", "multi": False, "queries": [], "defaults": {}}
+    query_name, lines = None, []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("-- @"):
+            match = PRESET_ANNOTATION.match(stripped)
+            if match:
+                key, value = match.group(1), match.group(2).strip()
+                if key == "description":
+                    preset["description"] = value
+                elif key == "multi":
+                    preset["multi"] = value.lower() == "true"
+                elif key == "query":
+                    if query_name is not None and "\n".join(lines).strip():
+                        preset["queries"].append((query_name, "\n".join(lines).strip()))
+                    query_name, lines = value, []
+                elif key in ("param", "params"):
+                    preset["params"] = value
+            continue
+        if stripped == "--":
+            continue
+        lines.append(line)
+    if "\n".join(lines).strip():
+        preset["queries"].append((query_name or "default", "\n".join(lines).strip()))
+    if not preset["params"] and params_column:
+        preset["params"] = params_column
+    for part in preset["params"].split(","):
+        match = PRESET_DEFAULT.match(part.strip())
+        if match:
+            preset["defaults"][match.group(1)] = match.group(2).strip()
+    return preset
+
+
+def required_params(params: str) -> list[str]:
+    names = []
+    for part in params.split(","):
+        part = part.strip()
+        if part and "(default" not in part:
+            names.append(part.split()[0])
+    return names
+
+
+def parameter_line(key: str, value: str) -> str:
+    """A .parameter line binding the value as a literal: an integer stays a
+    number, anything else becomes an SQL string. The double-quoted shell token
+    is evaluated as SQL, so the value is never interpreted as SQL itself."""
+    if value == "NULL":
+        literal = "NULL"  # key=NULL means "any" for filters written as :key IS NULL OR ...
+    elif re.fullmatch(r"-?(?:0|[1-9]\d*)", value):
+        literal = value
+    else:
+        literal = sql_literal(value)
+    token = '"' + literal.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f".parameter set :{key} {token}"
+
+
+def is_file_preset(name: str) -> bool:
+    return name.endswith(".sql")
+
+
+def preset_file_cell(path: str) -> str | None:
+    """The database a preset file declares with '-- @cell: NAME', if any."""
+    for line in Path(path).expanduser().read_text(encoding="utf-8").splitlines():
+        match = PRESET_ANNOTATION.match(line.strip())
+        if match and match.group(1) == "cell":
+            return match.group(2).strip()
+    return None
+
+
+def rewrite_file_call(argv: list[str]) -> list[str]:
+    """'[DATABASE] FILE.sql key=value ...' -> '[DATABASE] @FILE.sql key=value ...'.
+
+    A preset file then runs on the same path as a stored preset. Without a
+    database argument, the file's '-- @cell:' header names it.
+    """
+    positions, index = [], 0
+    while index < len(argv):
+        argument = argv[index]
+        if argument == "--":
+            break
+        if re.fullmatch(r"-[A-Za-z][\w-]*", argument):
+            index += 2 if argument in OPTIONS_WITH_ARGUMENT else 1
+            continue
+        positions.append(index)
+        if len(positions) == 2:
+            break
+        index += 1
+    for slot, position in enumerate(positions):
+        value = argv[position]
+        if value.endswith(".sql") and Path(value).expanduser().is_file():
+            argv = [*argv[:position], "@" + value, *argv[position + 1:]]
+            if slot == 0:
+                cell = preset_file_cell(value)
+                if not cell:
+                    raise RuntimeError(f"{value} names no database: add '-- @cell: NAME' or pass one")
+                argv = [*argv[:position], cell, *argv[position:]]
+            return argv
+    return argv
+
+
+def stored_presets(path: Path) -> dict[str, tuple[str, str]]:
+    """A database's _presets rows as {name: (sql, params)}, read by the pinned SQLite shell."""
+    database = str(path.resolve())
+    probe = subprocess.run(
+        [str(SQLITE), "-readonly", "-json", database,
+         "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='_presets';"],
+        capture_output=True, text=True,
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(probe.stderr.strip() or f"cannot read {database}")
+    if not json.loads(probe.stdout or "[]")[0]["n"]:
+        raise RuntimeError("this database has no _presets table")
+    result = subprocess.run(
+        [str(SQLITE), "-readonly", "-json", database,
+         "SELECT name, coalesce(sql,'') AS sql, coalesce(params,'') AS params FROM _presets;"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"cannot read the presets of {database}")
+    return {r["name"]: (r["sql"], r["params"]) for r in json.loads(result.stdout or "[]")}
+
+
+def expand_preset_call(database: Path | str | None, sql: str) -> str:
+    """Turn '@name key=value ...' into parameter bindings plus the preset's SQL.
+
+    The preset is the database's stored _presets row, or, when the name is a
+    path ending in .sql, that file read as written.
+    """
+    name, values = parse_preset_call(sql)
+    if not name:
+        return PRESET_LIST_SQL
+    if is_file_preset(name):
+        file = Path(name).expanduser()
+        if not file.is_file():
+            raise RuntimeError(f"preset file not found: {name}")
+        return bind_preset(name, parse_preset(file.read_text(encoding="utf-8"), ""), values)
+    path = sqlite_file_uri_path(database) if isinstance(database, str) else database
+    # Read through the pinned SQLite, as every query is: Python's own may be too old to parse
+    # the database's schema (a trigger raising a computed message needs SQLite 3.47 or later).
+    presets = stored_presets(Path(path))
+    row = presets.get(name)
+    names = list(presets)
+    if row is None:
+        close = difflib.get_close_matches(name, names, n=5, cutoff=0.6)
+        hint = f"; did you mean: {', '.join(close)}" if close else ""
+        raise RuntimeError(f"unknown preset @{name}{hint}; list them with: @")
+    return bind_preset(name, parse_preset(row[0] or "", row[1]), values)
+
+
+def bind_preset(name: str, preset: dict, values: dict[str, str]) -> str:
+    label = name if is_file_preset(name) else "@" + name
+    bound = {**preset["defaults"], **values}
+    missing = [key for key in required_params(preset["params"]) if key not in bound]
+    if missing:
+        usage = " ".join(f"{key}=VALUE" for key in missing)
+        raise RuntimeError(
+            f"{label} needs {', '.join(missing)}; parameters: {preset['params']}; "
+            f"call: {label} {usage}"
+        )
+    lines = [parameter_line(key, value) for key, value in bound.items()]
+    for query_name, query in preset["queries"]:
+        if preset["multi"]:
+            lines.append(f".print -- {query_name}")
+        lines.append(query.rstrip().rstrip(";") + ";")
+    return "\n".join(lines)
+
+
+def take_post(options: list[str]) -> tuple[list[str], str | None]:
+    """Remove -post from the shell options and return its specification."""
+    if "-post" not in options:
+        return options, None
+    index = options.index("-post")
+    return options[:index] + options[index + 2 :], options[index + 1]
+
+
+def run_post(spec: str, result: subprocess.CompletedProcess[str]) -> int:
+    """Hand a read's JSON rows to the post-selection step and print its rows."""
+    if result.returncode:
+        return emit(result)
+    words = shlex.split(spec)
+    if not words or words[0] != "mmr":
+        raise RuntimeError("-post supports one operation: 'mmr lambda=0.7 k=10'")
+    arguments: list[str] = []
+    for word in words[1:]:
+        key, sep, value = word.partition("=")
+        if not sep or key not in {"lambda", "k", "keep_embedding"}:
+            raise RuntimeError(f"mmr takes lambda=, k= and keep_embedding=1; got {word!r}")
+        if key == "keep_embedding":
+            if value == "1":
+                arguments.append("--keep-embedding")
+        else:
+            arguments.extend((f"--{key}", value))
+    computed = subprocess.run(
+        ["uv", "run", "--quiet", "--project", str(COMPUTE), "python", str(COMPUTE / "mmr.py"), *arguments],
+        input=result.stdout,
+        text=True,
+        capture_output=True,
+    )
+    return emit(computed)
+
+
+def split_invocation(argv: list[str]) -> tuple[list[str], str, str] | None:
+    if "--" in argv:
+        marker = argv.index("--")
+        tail = argv[marker + 1 :]
+        if len(tail) < 1:
+            return None
+        options = argv[:marker]
+        database = tail[0]
+        sql = tail[1] if len(tail) == 2 else (sys.stdin.read() if len(tail) == 1 and not sys.stdin.isatty() else "")
+        if len(tail) > 2:
+            raise RuntimeError("tracked flexSQL accepts one database and one SQL argument")
+        return options, database, sql
+
+    # Options may appear before or after the target, as in the sqlite3 shell;
+    # the first two non-option arguments are the target and the SQL.
+    options: list[str] = []
+    tail: list[str] = []
+    index = 0
+    while index < len(argv):
+        argument = argv[index]
+        index += 1
+        # A preset call ('@story session=abc') is several words; options may
+        # still follow its arguments.
+        preset_call = len(tail) >= 2 and tail[1].startswith("@")
+        if (len(tail) < 2 or preset_call) and re.fullmatch(r"-[A-Za-z][\w-]*", argument):
+            options.append(argument)
+            if argument in OPTIONS_WITH_ARGUMENT:
+                if index >= len(argv):
+                    return None
+                options.append(argv[index])
+                index += 1
+        else:
+            tail.append(argument)
+
+    if len(tail) > 2 and tail[1].startswith("@"):
+        return options, tail[0], shlex.join(tail[1:])
+    if len(tail) == 2:
+        return options, tail[0], tail[1]
+    if len(tail) == 1 and not sys.stdin.isatty():
+        return options, tail[0], sys.stdin.read()
+    if len(tail) > 2:
+        raise RuntimeError("tracked flexSQL accepts one database and one SQL argument")
+    return None
+
+
+def validate_tracked_input(options: list[str], sql: str) -> str:
+    if any(option in UNSAFE_OPTIONS for option in options):
+        raise RuntimeError("unsafe SQLite shell options are unavailable through flexSQL")
+    value = sql.strip()
+    if not value:
+        raise RuntimeError("SQL is empty")
+    if any(line.lstrip().startswith(".") for line in value.splitlines()):
+        raise RuntimeError("shell dot-commands are unavailable for tracked writes")
+    if TRANSACTION_CONTROL.search(value):
+        raise RuntimeError("flexSQL owns transaction control")
+    return value
+
+
+def setup_args(setup_sql: str) -> list[str]:
+    """Run an alias's stored setup SQL as trusted -cmd, silently, before the caller's SQL."""
+    registry_uri = REGISTRY.resolve().as_uri() + "?mode=ro"
+    setup = (
+        f"ATTACH DATABASE {sql_literal(registry_uri)} AS flex_registry;\n"
+        + setup_sql.rstrip()
+        + "\n;"
+    )
+    return [
+        "-cmd", ".output /dev/null",
+        "-cmd", f"SELECT eval({sql_literal(setup)},'');",
+        "-cmd", ".output stdout",
+    ]
+
+
+def tracked_script(
+    cell_id: str,
+    sql: str,
+    changeset_path: Path,
+    receipt_path: Path,
+) -> str:
+    cell = sql_literal(cell_id)
+    actor = sql_literal(actor_session())
+    statement = sql_literal(sql)
+    history = sql_literal(str(HISTORY))
+    changeset = sql_literal(str(changeset_path))
+    receipt = str(receipt_path).replace("\n", "")
+    schema_query = sql_literal(SCHEMA_QUERY)
+    # Bulk writers can reserve the attached history writer before its WAL snapshot.
+    # Keep ordinary reads unchanged; this is an explicit per-operation opt-in.
+    transaction_mode = os.environ.get('FLEXSQL_TRANSACTION_MODE', 'deferred').lower()
+    if transaction_mode not in {'deferred', 'immediate'}:
+        raise RuntimeError('FLEXSQL_TRANSACTION_MODE must be deferred or immediate')
+    begin = 'BEGIN IMMEDIATE' if transaction_mode == 'immediate' else 'BEGIN'
+    return f""".bail on
+.timeout 30000
+ATTACH {history} AS flex_history;
+PRAGMA flex_history.foreign_keys=ON;
+.output /dev/null
+.dbconfig attach_write off
+.output stdout
+CREATE TEMP TABLE __flexsql_mutation(
+  cell_id TEXT NOT NULL,actor_session TEXT NOT NULL,sql_text TEXT NOT NULL,
+  parent_id TEXT,schema_before TEXT NOT NULL,schema_after TEXT,
+  changes_before INTEGER,changes_delta INTEGER,
+  changeset_blob BLOB,changeset_id TEXT
+);
+{begin};
+INSERT INTO __flexsql_mutation(cell_id,actor_session,sql_text,parent_id,schema_before)
+SELECT {cell},{actor},{statement},
+       (SELECT changeset_id FROM flex_history.heads WHERE cell_id={cell}),
+       lower(hex(sha3_query({schema_query})));
+UPDATE __flexsql_mutation SET changes_before=total_changes();
+.session open main flexaudit
+{sql}
+.session flexaudit changeset {changeset_path}
+UPDATE __flexsql_mutation
+SET schema_after=lower(hex(sha3_query({schema_query}))),
+    changes_delta=max(total_changes()-changes_before-1,0),
+    changeset_blob=coalesce(readfile({changeset}),x'');
+UPDATE __flexsql_mutation
+SET changeset_id=CASE WHEN length(changeset_blob)>0 OR schema_before<>schema_after OR changes_delta>0 THEN
+  lower(hex(sha3(cell_id||char(0)||coalesce(parent_id,'')||char(0)||actor_session||char(0)||
+  sql_text||char(0)||schema_before||char(0)||schema_after||char(0)||hex(changeset_blob),256))) END;
+INSERT INTO flex_history.changesets(
+  changeset_id,cell_id,parent_id,committed_at,actor_session,sql_text,
+  schema_before,schema_after,changeset_blob,resulting_digest
+)
+SELECT changeset_id,cell_id,parent_id,unixepoch(),actor_session,sql_text,
+       schema_before,schema_after,changeset_blob,NULL
+FROM __flexsql_mutation WHERE changeset_id IS NOT NULL;
+INSERT INTO flex_history.heads(cell_id,changeset_id)
+SELECT cell_id,changeset_id FROM __flexsql_mutation WHERE changeset_id IS NOT NULL
+ON CONFLICT(cell_id) DO UPDATE SET changeset_id=excluded.changeset_id;
+COMMIT;
+.session flexaudit close
+.output {receipt}
+.mode json
+SELECT changeset_id IS NOT NULL AS tracked,changeset_id,cell_id,parent_id,actor_session,
+       length(changeset_blob) AS changeset_bytes,changes_delta,schema_before,schema_after,
+       lower(hex(sha3(sql_text,256))) AS sql_sha256
+FROM __flexsql_mutation;
+.output stdout
+"""
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not SQLITE.is_file() or not os.access(SQLITE, os.X_OK):
+        print(f"flexSQL: SQLite shell not found: {SQLITE}", file=sys.stderr)
+        return 1
+    try:
+        argv = rewrite_file_call(argv)
+        invocation = split_invocation(argv)
+        if invocation is None:
+            return passthrough(argv, readonly=True)
+        options, target_value, raw_sql = invocation
+        options, scope = take_scope(options)
+        options, post = take_post(options)
+        target = resolve_target(target_value)
+
+        # '@name key=value ...' runs SQL stored in the database's _presets.
+        # It expands here, so scope checks, embedding and the read path all
+        # apply to the stored SQL exactly as to SQL typed by the caller.
+        # A preset file ('FILE.sql key=value', rewritten to '@FILE.sql ...') runs
+        # on any target, setup aliases included.
+        if is_preset_call(raw_sql):
+            file_preset = is_file_preset(parse_preset_call(raw_sql)[0])
+            if not file_preset and (target.kind == "setup" or target.database is None):
+                raise RuntimeError("presets are stored in a database; call them on a database, not a setup alias")
+            raw_sql = expand_preset_call(target.database, raw_sql)
+
+        # Installed modules' launcher extensions rewrite their forms here, after
+        # presets and before the scope checks, so the result is checked like typed SQL.
+        raw_sql, module_attach = expand_modules(target, raw_sql, scope)
+
+        # A scoped call may touch only its in-scope databases: the target must be
+        # one, the others are attached read-only by the launcher, and reads run
+        # under SQLite's -safe mode so SQL cannot open anything else.
+        scoped = scope is not None
+        attach: list[str] = []
+        if scoped:
+            if any(option in UNSAFE_OPTIONS for option in options):
+                raise RuntimeError("unsafe SQLite shell options are unavailable in a scoped call")
+            check_scope(target, scope)
+            refuse_scoped_sql(raw_sql, SCOPED_READ_REFUSE)
+            # A setup alias attaches its own sources; attaching the scope as well
+            # would collide on shared names (an alias that attaches its own sources).
+            if target.kind != "setup":
+                attach = scope_attach_args(scope, target)
+
+        # Trusted setup before the caller's SQL: in-scope attachments, then the
+        # embedding model when the SQL embeds.
+        attach = [*attach, *module_attach, *embed_args(raw_sql)]
+
+        # SQL always reaches the shell on stdin, never as one argv value, so
+        # dot-commands such as .parameter work on every path.
+        script = ".bail on\n" + raw_sql + "\n"
+
+        # Post-selection runs over what a read returned; it never writes.
+        if post is not None:
+            shell_options = [option for option in options if option not in ("-readonly", "-json")]
+            read_script = ".bail on\n.mode json\n" + raw_sql + "\n"
+            if target.kind == "setup":
+                result = run_shell(":memory:", ".timeout 30000\n" + read_script, shell_options,
+                                   readonly=True, setup=[*setup_args(target.setup_sql or ""), *attach],
+                                   safe=scoped)
+            else:
+                if target.database is None:
+                    raise RuntimeError(f"database target is unresolved: {target_value}")
+                result = run_shell(target.database, read_script, shell_options,
+                                   readonly=True, setup=attach, safe=scoped)
+            return run_post(post, result)
+
+        if target.kind == "setup":
+            # Alias reads are a full SQLite shell over read-only attachments:
+            # dot-commands (.parameter, .read, ...), -cmd and ATTACH all work
+            # unless the call is scoped. query_only keeps the session from writing.
+            if not raw_sql.strip():
+                raise RuntimeError("SQL is empty")
+            setup_options = [option for option in options if option != "-readonly"]
+            return emit(run_shell(
+                ":memory:",
+                ".timeout 30000\n" + script,
+                setup_options,
+                readonly=True,
+                setup=[*setup_args(target.setup_sql or ""), *attach],
+                safe=scoped,
+            ))
+
+        database = target.database
+        if database is None:
+            raise RuntimeError(f"database target is unresolved: {target_value}")
+        if isinstance(database, str) and sqlite_file_uri_path(database) is not None:
+            if "-readonly" not in options:
+                raise RuntimeError("SQLite file URIs are available through flexSQL only with -readonly")
+            return emit(run_shell(database, script, options, setup=attach, safe=scoped))
+        if str(database) == ":memory:":
+            return emit(run_shell(database, script, options, setup=attach, safe=scoped))
+        if database.resolve() == HISTORY.resolve() or "-readonly" in options:
+            return emit(run_shell(database, script, options, readonly=True, setup=attach, safe=scoped))
+
+        # Reads are a full read-only shell. A failed read runs again on the tracked
+        # write path when SQLite refused it as read-only, or when it is plain SQL
+        # containing a writing statement (a later statement can fail only because
+        # an earlier write did not happen). SQL with shell commands can never run
+        # on the write path, so its failure is the read's own error.
+        probe = run_shell(database, script, options, readonly=True, setup=attach, safe=scoped)
+        shell_commands = "-cmd" in options or any(
+            line.lstrip().startswith(".") for line in raw_sql.splitlines()
+        )
+        retry = READONLY_REFUSAL in probe.stderr or (
+            WRITE_STATEMENT.search(raw_sql) is not None and not shell_commands
+        )
+        if probe.returncode == 0 or not retry:
+            return emit(probe)
+
+        sql = validate_tracked_input(options, raw_sql)
+        if scoped:
+            refuse_scoped_sql(sql, SCOPED_WRITE_REFUSE)
+        cell_id = target.identity or str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"flex:database:{database.resolve()}")
+        )
+        ensure_history()
+        with tempfile.NamedTemporaryFile(prefix="flexsql-", suffix=".changeset", delete=False) as handle:
+            changeset_path = Path(handle.name)
+        with tempfile.NamedTemporaryFile(prefix="flexsql-", suffix=".receipt", delete=False) as handle:
+            receipt_path = Path(handle.name)
+        changeset_path.unlink(missing_ok=True)
+        receipt_path.unlink(missing_ok=True)
+        try:
+            result = run_shell(
+                database,
+                tracked_script(cell_id, sql, changeset_path, receipt_path),
+                options,
+                setup=attach,
+            )
+            receipt = receipt_path.read_text(encoding="utf-8") if receipt_path.is_file() else ""
+        finally:
+            changeset_path.unlink(missing_ok=True)
+            receipt_path.unlink(missing_ok=True)
+        try:
+            payload = json.loads(receipt) if receipt else []
+        except json.JSONDecodeError:
+            payload = []
+        tracked = bool(payload and payload[0].get("tracked"))
+        if result.returncode == 0 and tracked:
+            try:
+                checkpoint_database(database)
+            except RuntimeError as error:
+                raise RuntimeError(f"mutation committed but checkpoint failed: {error}") from error
+        if result.stdout:
+            print(result.stdout, end="")
+        if tracked:
+            print(receipt, end="" if receipt.endswith("\n") else "\n")
+        return emit(subprocess.CompletedProcess(result.args, result.returncode, "", result.stderr))
+    except Exception as error:
+        print(f"flexSQL: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
