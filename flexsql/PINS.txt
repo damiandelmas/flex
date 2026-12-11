@@ -1,7 +1,7 @@
 # Binary pins (binaries are not committed; verify these hashes on every host)
 # BUNDLE=flexsql-bin-v1
 # SQLITE_VERSION=3.53.4
-# MODEL_RELEASE=flexsql-model-ed3a84b570c5
+# MODEL_URL=https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.f32.gguf
 # generated 2026-10-20, launcher re-pinned 2026-10-27, vec0.so rebuilt with AVX 2026-10-23
 # fileio.so added 2026-12-11 (extensions/fileio.c, SQLite version-3.53.4 ext/misc, cc -O2, gcc 13.3.0)
 # (extensions/build-vec0.sh; sqlite-vec v0.1.9, SQLite 3.53.4 headers, gcc 13.3.0)

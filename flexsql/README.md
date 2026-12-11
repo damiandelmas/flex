@@ -169,23 +169,24 @@ A copy left on disk is loaded only for a database that carries its
 
 ## Getting the binaries
 
-The pinned binaries are not committed. They are published as GitHub releases of this project: a bundle (`flexsql-bin-vN`: the SQLite shell, `eval.so`, `vec0.so`, `ai.so`,
-`fileio.so`, `MANIFEST.txt`) and the Nomic model as its own release (`flexsql-model-<first 12
-characters of its sha256>`). `PINS.txt` names both (`# BUNDLE=`, `# MODEL_RELEASE=`) and holds every
-sha256. Linux x86_64 only; `vec0.so` needs AVX2 and FMA.
+The pinned binaries are not committed. The SQLite shell and the extensions (`eval.so`, `vec0.so`,
+`ai.so`, `fileio.so`) are published as a GitHub release of this project (`flexsql-bin-vN`, with a
+`MANIFEST.txt`). The Nomic embedding model is downloaded from Hugging Face
+(`nomic-ai/nomic-embed-text-v1.5-GGUF`, Apache-2.0). `PINS.txt` names the release (`# BUNDLE=`) and the
+model's address (`# MODEL_URL=`) and holds every sha256, so each download is checked against the pin.
+Linux x86_64 only; `vec0.so` needs AVX2 and FMA. The script needs only `curl` for a public release (or a
+logged-in `gh`, for a private mirror).
 
 ```bash
-gh auth status                             # or export GH_TOKEN=... for a private mirror
 flexsql/fetch-binaries.sh                  # download what is missing, verify every pin, safe to re-run
 ```
 
 The script puts the shell at `flexsql/bin/sqlite3`, where the launcher looks first; the launcher also finds
 `FLEXSQLITE_BIN` if you set it.
 
-To cut a build: change the pinned files and `PINS.txt`, bump `# BUNDLE=` when any pin changes (and
-`# MODEL_RELEASE=` when the model changes), commit, push the branch, then run
-`flexsql/release-binaries.sh` (a dry run) and `flexsql/release-binaries.sh --publish`. An existing
-release is never overwritten. FlexWS snapshots take their binaries from the same release.
+To cut a build: change the pinned files and `PINS.txt`, bump `# BUNDLE=` when any pin changes, commit,
+then run `flexsql/release-binaries.sh` (a dry run) and `flexsql/release-binaries.sh --publish`. An
+existing release is never overwritten.
 
 ## Embedding a question in SQL
 

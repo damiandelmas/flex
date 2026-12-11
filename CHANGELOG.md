@@ -4,6 +4,48 @@ Public changes to **flex** ([getflex.dev](https://getflex.dev)).
 
 ---
 
+## 0.59.1 — December 11, 2026
+
+flexSQL's binaries need no GitHub account.
+
+- `flexsql/fetch-binaries.sh` downloads the SQLite shell and the extensions from this project's
+  `flexsql-bin-v1` release with `curl` (a logged-in `gh` is used when there is one), and the embedding
+  model from Hugging Face (`nomic-ai/nomic-embed-text-v1.5-GGUF`, Apache-2.0). Every file is checked against its
+  sha256 in `flexsql/PINS.txt`. The 0.59.0 note about downloading the model from this project's releases is
+  replaced by this.
+
+---
+
+## 0.59.0 — December 11, 2026
+
+Ledger notes are read by when the work happened, and flexSQL is part of the repository.
+
+**Ledger**
+
+- Each note carries the session of its target and the time of its message
+  (`target_source_id`, `target_time`), and a `ledger_notes` view reads them with
+  `cell_id`, `session_id`, `kind`, `message_time` and `written_at`. Asking for the last
+  week of work no longer means slicing ids or sorting by when a note was written.
+- Ledger schema version 8. The migration adds the two columns, recreates the views and
+  fixes a note whose write time was stored in milliseconds. `python -m
+  flex.modules.extension.ledger.targets` places notes written without their location.
+- A new note supplies its session and time in the same insert, by selecting them from the
+  target cell's message row. `@orient` now teaches that and the query above.
+
+**flexSQL**
+
+- flexSQL, a launcher over a pinned SQLite 3.53.4 with sqlite-vec, sqlite-ai, FTS5 and tracked
+  writes, is now in the repository (`flexsql/`). `flexsql/fetch-binaries.sh` downloads its
+  pinned binaries and the embedding model from this project's releases and verifies each
+  against `PINS.txt`. Linux x86_64 with AVX2 and FMA.
+- The `flex` MCP tool hands a query that uses none of the engine's own forms to the launcher
+  when it is present (read-only), so the tool and the `flexsql` command give the same answers,
+  including file reads. Without the launcher the engine answers as before.
+- Questions are embedded by sqlite-ai when the launcher's model is present, and by the
+  engine's own embedder otherwise.
+
+---
+
 ## 0.58.0 — December 8, 2026
 
 Similarity is scored by SQL on sqlite-vec over a serving store, and the engine
