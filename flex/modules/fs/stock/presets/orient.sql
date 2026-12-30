@@ -1,9 +1,9 @@
 -- @name: orient
--- @description: Live contract for one mixed filesystem cell.
+-- @description: Live contract for one mixed filesystem database.
 -- @multi: true
 
 -- @query: about
-SELECT COALESCE((SELECT value FROM _meta WHERE key='description'), 'filesystem cell') AS description,
+SELECT COALESCE((SELECT value FROM _meta WHERE key='description'), 'filesystem database') AS description,
        (SELECT value FROM _meta WHERE key='source_path') AS root;
 
 -- @query: configuration

@@ -2,19 +2,15 @@
 """
 Recovery: synthesize the missing `_raw_chunks` row for orphaned tool bodies.
 
-## Cause (already fixed at ingest, see worker.py _store_content_raw callers)
+## Cause
 
-Before the fix, `tool_result` content (and file-history-snapshot backup
-content) was anchored to the *replying* line's chunk_id — a 'user' JSONL
-line whose content is ONLY tool_result items. That line never gets a
-`_raw_chunks` row: chunk materialization only happens for lines carrying
-text/thinking/tool_use. The content landed safely in `_raw_content` and
-`_edges_raw_content` (both keyed by that never-created chunk_id), but the
-chunk itself — the thing every view (`messages`, `chunks`, `files`,
-`@file-search`) joins through — was never inserted. Forward ingest now
-anchors to the originating tool_use's chunk instead (see the comment at
-worker.py:1189), so this defect is closed for new data. This script repairs
-the ~1.39M historical edges left pointing at chunk_ids that don't exist.
+A `tool_result` (or a file-history-snapshot backup) anchored to the *replying*
+line's chunk_id has no chunk: a 'user' JSONL line whose content is ONLY
+tool_result items never gets a `_raw_chunks` row, since chunks are made only for
+lines carrying text/thinking/tool_use. The content is in `_raw_content` and
+`_edges_raw_content`, but the chunk every view (`messages`, `chunks`, `files`,
+`@file-search`) joins through is missing. The loader anchors to the originating
+tool_use's chunk instead. This script repairs edges stored the other way.
 
 ## What this script does — additive only
 
@@ -28,11 +24,10 @@ For every `_edges_raw_content` row whose `chunk_id` has no matching
     = NULL (picked up by the normal embed pass); timestamp = the earliest
     `_raw_content.first_seen` among that chunk's bodies.
   - `_edges_source(chunk_id, source_id, position)` — chunk_id format is
-    always `<session_id>_<line_number>` (verified: 5000/5000 orphan sample
-    match `^[0-9a-f-]+_\\d+$`); source_id = session_id, position = line
+    always `<session_id>_<line_number>`; source_id = session_id, position = line
     number. source_type is left to its column default ('message').
   - `_types_message(chunk_id, type, role, chunk_number)` — type='tool_call'
-    (matches the 475,202 existing body-carrying chunks that already use
+    (matches the other body-carrying chunks that use
     this type for tool bodies). role='user' for ordinary tool_result
     replies (that JSONL line is always a 'user' entry); role is left NULL
     for `_file_backup`/`_file_snapshot` groups, whose anchor line can be
@@ -45,7 +40,7 @@ Every statement is `INSERT OR IGNORE`. Existing rows — in `_raw_chunks`,
 anywhere else — are never UPDATEd or DELETEd. A chunk that already exists
 (not orphaned) is never touched. Re-running is idempotent.
 
-## Sessions with no `_raw_sources` row (~491 of ~22,500 owning sessions)
+## Sessions with no `_raw_sources` row
 
 `_edges_source.source_id` is not FK-enforced and every view LEFT JOINs
 `_raw_sources`, so a synthesized edge pointing at a source_id with no
@@ -257,8 +252,8 @@ def main():
     parser.add_argument('--limit', type=int, default=0, help='Max orphan chunks to process (0=all)')
     parser.add_argument('--batch-size', type=int, default=20000, help='Rows per commit batch')
     parser.add_argument('--db-path', type=str, default=None,
-                         help='Override cell path (for testing against a copy). '
-                              'Defaults to the registered claude_code cell.')
+                         help='Override database path (for testing against a copy). '
+                              'Defaults to the registered claude_code database.')
     args = parser.parse_args()
 
     if args.db_path:
@@ -269,7 +264,7 @@ def main():
     else:
         resolved = resolve_cell('claude_code')
         if not resolved:
-            print("[recover_orphan_bodies] FATAL: claude_code cell not found", file=sys.stderr)
+            print("[recover_orphan_bodies] FATAL: claude_code database not found", file=sys.stderr)
             sys.exit(1)
         db_path = str(resolved)
         db = open_cell(db_path)

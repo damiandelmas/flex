@@ -6,6 +6,7 @@ The folder is `markdown` but the CLI surface is `obsidian` — the module
 handles both Obsidian vaults and plain markdown trees.
 """
 
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -30,12 +31,12 @@ def register_args(parser) -> None:
     if '--vault' not in _existing:
         parser.add_argument(
             '--vault', default=None,
-            help='Path to Obsidian vault (--module obsidian only). Auto-detected if omitted.',
+            help=argparse.SUPPRESS,          # --module obsidian, which flex-wiki replaces
         )
     if '--name' not in _existing:
         parser.add_argument(
             '--name', default=None,
-            help='Cell name override (--module obsidian only).',
+            help='Database name override (--module obsidian only).',
         )
 
 
@@ -113,8 +114,8 @@ def run(args, console) -> None:
     cell_type = 'obsidian' if (vp / '.obsidian').is_dir() else 'markdown'
 
     console.print(f"  Indexing vault       [bold]{vp}[/bold]")
-    console.print(f"  Cell name            {cell_name}")
-    console.print(f"  Cell type            {cell_type}")
+    console.print(f"  Database name            {cell_name}")
+    console.print(f"  Database type            {cell_type}")
     console.print()
 
     try:
@@ -156,13 +157,13 @@ def run(args, console) -> None:
         panel_content.append("http://localhost:7134/mcp\n\n", style="green")
     else:
         panel_content.append("externally managed\n\n", style="dim")
-    panel_content.append("  flex search --cell ", style="bold")
+    panel_content.append("  flex search --database ", style="bold")
     panel_content.append(f"{cell_name} ", style="bold green")
     panel_content.append('"@orient"\n', style="bold")
-    panel_content.append("  flex search --cell ", style="bold")
+    panel_content.append("  flex search --database ", style="bold")
     panel_content.append(f"{cell_name} ", style="bold green")
     panel_content.append('"@hubs"\n', style="bold")
-    panel_content.append("  flex search --cell ", style="bold")
+    panel_content.append("  flex search --database ", style="bold")
     panel_content.append(f"{cell_name} ", style="bold green")
     panel_content.append('"@ghost-notes"\n', style="bold")
     console.print(Panel(panel_content, padding=(1, 2), highlight=False))

@@ -22,24 +22,21 @@ from flex.modules.markdown.compile.wikilinks import (
 )
 
 # Vault reconcile cadence. The walk is an rglob + stat over the whole vault; on a
-# real vault on a slow mount it is ~165s for 22k notes and NO per-file tuning fixes
-# that — the cost is the walk itself. It ran on every ~2s tick of the daemon's
-# single serial loop, so it starved capture and every corpus cell behind it for
-# minutes at a time.
+# large vault on a slow mount it takes minutes and no per-file tuning fixes
+# that — the cost is the walk itself. On every tick of the daemon's single serial
+# loop it would starve capture and every corpus cell behind it.
 #
-# Same rule the corpus drain already settled: the walk is the correctness FLOOR,
-# not the freshness path. Sub-cadence freshness is the watcher's job (this cell is
-# watched); the walk only has to catch what events miss, so it does not belong on
-# every tick. Env-tunable.
+# The walk is the correctness FLOOR, not the freshness path. Sub-cadence
+# freshness is the watcher's job (this cell is watched); the walk only has to
+# catch what events miss, so it does not belong on every tick. Env-tunable.
 _VAULT_RECONCILE_INTERVAL_S = float(
     os.environ.get("FLEX_VAULT_RECONCILE_INTERVAL_S", "900"))
 # Seeded to None → first tick DEFERS the walk one full interval, it does not run it.
-# The corpus drain seeds its cursor to 0.0 so a restart reconciles immediately, and
-# that is right there: its walk is pruned and cheap (~76ms). This one is 165s of 9p
-# round-trips, so "run it on the first tick" means every restart pays a ~3-minute
-# capture stall before the daemon does anything else. `last_soma_heal = time.time()`
-# is the precedent in this same loop: an expensive periodic pass starts its clock at
-# startup rather than firing into a cold process.
+# The corpus drain seeds its cursor to 0.0 so a restart reconciles immediately,
+# which is right there: its walk is pruned and cheap. This one is slow, so
+# "run it on the first tick" would stall capture on every restart. An expensive
+# periodic pass starts its clock at startup rather than firing into a cold
+# process.
 _last_vault_scan: float | None = None
 
 # Module-level stat-signature cache, persisted across daemon ticks
@@ -377,10 +374,10 @@ def scan_markdown_cells(embed_fn=None, deadline: float | None = None,
             db.execute("DELETE FROM _meta WHERE key='drain_cursor:markdown'")
         selected_added = []
         for candidate_key, (kind, entry, signature, content_hash) in selected:
-            # A COUNT bound is not a TIME bound (cf. the document-workspace scans). This
+            # A COUNT bound is not a TIME bound (cf. the docpac scan). This
             # runs inside the daemon's single serial tick, and a vault can live on a
-            # slow mount (/mnt/c under WSL) with tens of thousands of notes, so a
-            # 200-file batch can stall the loop for minutes — starving capture and
+            # slow mount (/mnt/c under WSL) with very many notes, so one batch can stall
+            # the loop for minutes — starving capture and
             # every corpus cell behind it. The fair_batch cursor is durable: what
             # this defers resumes next tick.
             if deadline is not None and time.time() >= deadline:

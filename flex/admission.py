@@ -7,13 +7,14 @@ receipt is only useful to people reading diagnostics.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from flex.portable import lock, unlock
 
 
 def flex_home() -> Path:
@@ -45,7 +46,7 @@ class HeavyWorkLease:
         except OSError:
             pass
         try:
-            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+            unlock(fd)
         finally:
             fd.close()
 
@@ -75,7 +76,7 @@ def try_heavy_lease(*, detail: str | None = None,
     deadline = time.monotonic() + timeout
     while True:
         try:
-            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock(fd)
             break
         except BlockingIOError:
             remaining = deadline - time.monotonic()
@@ -113,7 +114,7 @@ class CellWorkLease:
 
     def __exit__(self, *_unused):
         if self.fd is not None:
-            fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
+            unlock(self.fd)
             self.fd.close()
             self.fd = None
 
@@ -126,7 +127,7 @@ def try_cell_lease(database: str | Path) -> CellWorkLease:
     directory.mkdir(parents=True, exist_ok=True)
     fd = (directory / f"{key}.lock").open("a+")
     try:
-        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock(fd)
     except BlockingIOError:
         fd.close()
         return CellWorkLease(None, False)

@@ -1,12 +1,12 @@
 """One-off migration: re-type a docpac cell's doc_type to the category.subtype
-coordinate (option C).
+coordinate.
 
-Re-derives doc_type per source through the NEW pipeline (folder coordinate +
+Re-derives doc_type per source through the current pipeline (folder coordinate +
 _flex_types.json sidecar + frontmatter override), then UPDATEs _raw_sources and
 _types_docpac in place — NO re-embed, embeddings/graph untouched — and reinstalls
 the curated views (which split doc_type → category/subtype).
 
-Run with PYTHONPATH=<worktree> so it uses the new grammar. Idempotent: running
+Idempotent: running
 twice produces the same coordinate.
 
     python -m flex.modules.docpac.manage.retype_coordinate --cell PATH --corpus DIR [--dry-run]
@@ -82,7 +82,7 @@ def retype(cell_path: str, corpus_root: str, dry_run: bool = False) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--cell', required=True)
+    ap.add_argument('--database', '--cell', dest='cell', metavar='DATABASE', required=True)
     ap.add_argument('--corpus', required=True)
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()

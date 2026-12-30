@@ -32,10 +32,9 @@ from pathlib import Path
 from flex.registry import resolve_cell
 
 
-_EXT_MODULES = {}
 
 
-# C3 — untrusted-input validation for registry.refresh_script / refresh_module.
+# Untrusted-input validation for registry.refresh_script / refresh_module.
 # Both fields originate from the registry, which is user-controlled under
 # normal operation but reachable via poisoned cell downloads, SDK-registered
 # refresh scripts, or direct SQL. Treat as untrusted on every refresh cycle.
@@ -244,12 +243,6 @@ def _reload_external_refresh_module(module_path: str, mod):
     return importlib.import_module(module_path)
 
 
-try:
-    from flex.modules.registry_ext import _EXT_MODULES
-except ImportError:
-    pass
-
-
 def run_due_refreshes(force: bool = False) -> dict:
     """The entire refresh lifecycle in one function.
 
@@ -284,28 +277,8 @@ def _should_sync(cell_name: str) -> bool:
 
 
 def discover_cells():
-    """Return list of cell names that have refresh capability.
-
-    Merges two sources:
-    1. Legacy _EXT_MODULES dict (built-in modules with refresh.py)
-    2. Registry cells with lifecycle='refresh' (SDK-built cells with refresh_script)
-
-    Deduplicated by name.
-    """
+    """The names of the databases whose registry row says how they are refreshed (lifecycle 'refresh')."""
     available = set()
-
-    # Legacy path: hardcoded module dict
-    for cell_name, module_path in _EXT_MODULES.items():
-        cell_path = resolve_cell(cell_name)
-        if not cell_path:
-            continue
-        try:
-            importlib.import_module(module_path)
-            available.add(cell_name)
-        except ImportError:
-            pass
-
-    # Registry path: cells with lifecycle='refresh'
     try:
         from flex.registry import discover_refreshable
         for cell in discover_refreshable():
@@ -368,10 +341,8 @@ def _refresh_cell(cell_name, graph=False, dry_run=False, since_days=None, quiet=
                   scheduled: bool = False):
     """Refresh a single cell.
 
-    Three paths in priority order:
-    1. Registry refresh_module (importable Python module with refresh())
-    2. Registry refresh_script (subprocess — for SDK-built cells)
-    3. Legacy _EXT_MODULES dict (fallback during transition)
+    Its registry row names what does it: a refresh_module (a Python module with
+    refresh()), or a refresh_script (run as a process of its own).
 
     Returns stats dict or None on error.
     """
@@ -381,10 +352,9 @@ def _refresh_cell(cell_name, graph=False, dry_run=False, since_days=None, quiet=
     cell_path = resolve_cell(cell_name)
     if not cell_path:
         if not quiet:
-            print(f"[{cell_name}] Cell not found in registry", file=sys.stderr)
+            print(f"[{cell_name}] Database not found in registry", file=sys.stderr)
         return None
 
-    # Resolve refresh method: registry first, legacy fallback
     refresh_module = None
     refresh_script = None
 
@@ -397,10 +367,6 @@ def _refresh_cell(cell_name, graph=False, dry_run=False, since_days=None, quiet=
                 break
     except Exception:
         pass
-
-    # Fallback to legacy dict
-    if not refresh_module and not refresh_script:
-        refresh_module = _EXT_MODULES.get(cell_name)
 
     if not refresh_module and not refresh_script:
         if not quiet:
@@ -415,7 +381,7 @@ def _refresh_cell(cell_name, graph=False, dry_run=False, since_days=None, quiet=
         stats = None
 
         if refresh_script:
-            # C3 — validate path before subprocess execution
+            # validate path before subprocess execution
             ok, reason = _is_safe_refresh_script(refresh_script)
             if not ok:
                 raise RuntimeError(f"unsafe refresh_script ({reason}): {refresh_script}")
@@ -431,7 +397,7 @@ def _refresh_cell(cell_name, graph=False, dry_run=False, since_days=None, quiet=
             stats = {'script': refresh_script, 'returncode': 0}
 
         elif refresh_module:
-            # C3 — validate module path before import
+            # validate module path before import
             ok, reason = _is_safe_refresh_module(refresh_module)
             if not ok:
                 raise RuntimeError(f"unsafe refresh_module ({reason}): {refresh_module}")
@@ -550,19 +516,19 @@ def main():
     _load_secrets()
 
     parser = argparse.ArgumentParser(
-        description='Unified refresh for refreshable cells')
-    parser.add_argument('--cells', nargs='+', default=None,
-                        help='Cell names, comma- or space-separated (default: all discovered)')
+        description='Unified refresh for refreshable databases')
+    parser.add_argument('--databases', '--cells', dest='cells', metavar='DATABASE', nargs='+', default=None,
+                        help='Database names, comma- or space-separated (default: all discovered)')
     parser.add_argument('--graph', action='store_true',
-                        help='Force graph rebuild on all cells')
+                        help='Force graph rebuild on all databases')
     parser.add_argument('--dry-run', action='store_true',
                         help='Check for new data without ingesting')
     parser.add_argument('--since', default=None, type=str,
                         help='Pull this many days back (e.g. 7d). Overrides cursors.')
     parser.add_argument('--list', action='store_true',
-                        help='List available cells and exit')
+                        help='List available databases and exit')
     parser.add_argument('--due', action='store_true',
-                        help='Run one scheduled pass for cells due to refresh')
+                        help='Run one scheduled pass for databases due to refresh')
     parser.add_argument('--watches', action='store_true',
                         help='Run one isolated lifecycle=watch reconciliation pass')
     args = parser.parse_args()
@@ -593,20 +559,17 @@ def main():
         cell_names = discover_cells()
 
     if args.list:
-        all_known = list(_EXT_MODULES.keys())
-        available = discover_cells()
-        for name in all_known:
-            status = "OK" if name in available else "NOT FOUND"
-            print(f"  {name:15s} {status}")
+        for name in discover_cells():
+            print(f"  {name}")
         return
 
     if not cell_names:
-        print("No cells to refresh.", file=sys.stderr)
+        print("No databases to refresh.", file=sys.stderr)
         return
 
     ts = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     print(f"===== {ts} =====", file=sys.stderr)
-    print(f"Cells: {', '.join(cell_names)}", file=sys.stderr)
+    print(f"Databases: {', '.join(cell_names)}", file=sys.stderr)
     if args.dry_run:
         print("Mode: dry-run", file=sys.stderr)
     print(file=sys.stderr)
@@ -641,7 +604,7 @@ def main():
 
     elapsed = time.time() - t_total
     print(f"\n{'=' * 50}", file=sys.stderr)
-    print(f"Total: {elapsed:.1f}s across {len(cell_names)} cells", file=sys.stderr)
+    print(f"Total: {elapsed:.1f}s across {len(cell_names)} databases", file=sys.stderr)
 
     # Summary
     any_hooked = False

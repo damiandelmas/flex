@@ -352,7 +352,7 @@ def _format_sub(label: str, r: dict) -> str:
 
 def report(results: list[dict], dry_run: bool = False) -> int:
     if not results:
-        print("No matching registered cells.")
+        print("No matching registered databases.")
         return 1
 
     print("Edge-table dedupe" + (" (dry run)" if dry_run else ""))
@@ -375,11 +375,11 @@ def report(results: list[dict], dry_run: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Dedupe _edges_source / _edges_delegations on existing cells"
+        description="Dedupe _edges_source / _edges_delegations on existing databases"
     )
-    parser.add_argument("--cell", default=None, help="Only this cell (default: all registered cells)")
+    parser.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default=None, help="Only this database (default: all registered databases)")
     parser.add_argument("--dry-run", action="store_true", help="Report counts only, write nothing")
-    parser.add_argument("--vacuum", action="store_true", help="VACUUM cells that were actually deduped")
+    parser.add_argument("--vacuum", action="store_true", help="VACUUM databases that were actually deduped")
     args = parser.parse_args(argv)
 
     results = run([args.cell] if args.cell else None, dry_run=args.dry_run, vacuum=args.vacuum)

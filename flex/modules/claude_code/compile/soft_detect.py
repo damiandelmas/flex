@@ -2,8 +2,9 @@
 """
 Soft file operation detection from Bash commands.
 
-Parses Bash command text to infer file writes, edits, moves, etc.
-Returns detected operations with confidence levels.
+Reads a command as a shell does (quotes, heredocs, redirections, cd) and infers
+which files it reads, writes, edits, copies, moves or deletes. What stands
+inside quotes or a heredoc is an argument, never a command of its own.
 """
 
 import os
@@ -19,317 +20,272 @@ class SoftFileOp:
     confidence: str   # low, medium, high
     detection_method: str = "parsed"
 
-# Characters that mean a captured token is shell syntax, not a literal path:
-# unexpanded vars ($VAR), brace expansion ({a,b}), globs (*?), command
-# substitution / quotes / lists. Targets containing any of these are dropped.
-_SHELL_META = set('${}*?()"\'`,;')
+# Characters that mean a word is not a literal path: unexpanded vars ($VAR),
+# brace expansion ({a,b}), globs (*?), substitutions, lists.
+_SHELL_META = set('${}*?()"\'`,;<>|\n')
+
+# Words that stand before a command and are not one.
+_BEFORE = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time",
+           "sudo", "nohup", "command", "exec", "env", "nice", "ionice", "stdbuf", "timeout"}
+_READERS = {"cat", "head", "tail", "less", "more", "wc", "file", "stat",
+            "md5sum", "sha256sum", "sha1sum", "shasum"}
+# Options whose value is the next word.
+_VALUED = {
+    "head": {"-n", "-c"}, "tail": {"-n", "-c", "--pid", "-s"}, "stat": {"-c", "-f", "--format", "--printf"},
+    "shasum": {"-a"}, "sed": {"-e", "-f", "-l"}, "touch": {"-d", "-t", "-r"}, "mkdir": {"-m"},
+    "cp": {"-t", "-S"}, "mv": {"-t", "-S"}, "nice": {"-n"}, "ionice": {"-c", "-n"}, "timeout": {"-k", "-s"},
+    "grep": {"-A", "-B", "-C", "-m", "-e", "-f", "-d", "-D"},
+    "rg": {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-r", "-j", "-M", "-d", "--glob", "--type", "--sort", "--max-depth"},
+}
 
 
-def _looks_pathlike(token: str) -> bool:
-    """True if a raw captured token plausibly names a file path.
-
-    Used to gate the generic `CMD > target` redirect, whose `>` can also be a
-    comparison inside a heredoc body or script (e.g. `if a > b:`).
-    """
-    return bool(token) and (
-        token.startswith(('/', '~', './', '../')) or '/' in token or '.' in token
-    )
-
-
-def _clean_target(fp: str) -> str | None:
-    """Strip trailing punctuation/quotes; reject tokens that are shell syntax.
-
-    Returns the cleaned path, or None if the token should be dropped.
-    """
-    if not fp:
-        return None
-    fp = fp.strip().strip('\'"')
-    fp = fp.rstrip(':,;)') .rstrip('\'"')
-    if not fp:
-        return None
-    if any(ch in fp for ch in _SHELL_META):
+def _clean_target(fp: str) -> Optional[str]:
+    """The path, or None where the word is shell syntax or no path at all."""
+    fp = (fp or "").strip()
+    if not fp or fp == "-" or any(ch in fp for ch in _SHELL_META):
         return None
     return fp
+
+
+def _close(text: str, i: int) -> int:
+    """Where the bracket that opened just before i closes, past any quotes."""
+    depth = 1
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 1
+        elif c == "'":
+            i = text.find("'", i + 1)
+            if i < 0:
+                return len(text)
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i
+        i += 1
+    return len(text)
+
+
+def _read(text: str) -> list:
+    """The commands in order: ("run", words, [(operator, target)]), with
+    ("(",) and (")",) around a subshell. A command the text breaks off in, such as an
+    unclosed quote, is left out."""
+    out, words, redirects = [], [], []
+    word, pending, heredocs = None, None, []        # pending: the redirection a word completes
+    i, n = 0, len(text)
+
+    def end_word():
+        nonlocal word, pending
+        if word is None:
+            return
+        if pending is None:
+            words.append(word)
+        elif pending.startswith("<<") and pending != "<<<":
+            heredocs.append((word, pending == "<<-"))
+        elif pending != "<<<" and pending != "dup":
+            redirects.append((pending, word))
+        word, pending = None, None
+
+    def end_command():
+        nonlocal words, redirects
+        end_word()
+        if words or redirects:
+            out.append(("run", words, redirects))
+        words, redirects = [], []
+
+    def inner(start):
+        """A substitution runs commands of its own; to the word it is unknown."""
+        nonlocal word
+        stop = _close(text, start)
+        out.append(("(",))
+        out.extend(_read(text[start:stop]))
+        out.append((")",))
+        word = (word or "") + "$"
+        return stop + 1
+
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            if text[i + 1:i + 2] != "\n":
+                word = (word or "") + text[i + 1:i + 2]
+            i += 2
+        elif c == "'":
+            stop = text.find("'", i + 1)
+            if stop < 0:
+                return out
+            word = (word or "") + text[i + 1:stop]
+            i = stop + 1
+        elif c == '"':
+            word, i = word or "", i + 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    word += text[i + 1]
+                    i += 2
+                elif text.startswith("$(", i) and not text.startswith("$((", i):
+                    i = inner(i + 2)
+                else:
+                    word += text[i]
+                    i += 1
+            if i >= n:
+                return out
+            i += 1
+        elif text.startswith("$((", i) or (text.startswith("((", i) and word is None and not words):
+            i = _close(text, i + (2 if c == "$" else 1)) + 1
+            word = (word or "") + "$"
+        elif text.startswith("$(", i) or (c in "<>" and text[i + 1:i + 2] == "("):
+            i = inner(i + 2)
+        elif c == "`":
+            stop = text.find("`", i + 1)
+            if stop < 0:
+                return out
+            out.extend(_read(text[i + 1:stop]))
+            word, i = (word or "") + "$", stop + 1
+        elif c == "#" and word is None:
+            stop = text.find("\n", i)
+            i = n if stop < 0 else stop
+        elif c == "\n":
+            end_command()
+            i += 1
+            for mark, tabs in heredocs:             # their bodies start here
+                while i < n:
+                    stop = text.find("\n", i)
+                    stop = n if stop < 0 else stop
+                    line, i = text[i:stop], stop + 1
+                    if (line.lstrip("\t") if tabs else line) == mark:
+                        break
+            heredocs.clear()
+        elif c in " \t\r":
+            end_word()
+            i += 1
+        elif words[:1] == ["[["]:                   # < and > compare here
+            word, i = (word or "") + c, i + 1
+            if word == "]]":
+                end_word()
+                words = ["true"]
+        elif c in "<>" or text.startswith("&>", i):
+            if word is not None and word.isdigit():
+                word = None                         # the descriptor of 2>
+            end_word()
+            m = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<|>>|>\||>").match(text, i)
+            pending, i = m.group(0), m.end()
+            if text[i:i + 1] == "&":
+                pending, i = "dup", i + 1
+        elif c in ";&|":
+            end_command()
+            i += 1
+        elif c in "()":
+            end_command()
+            out.append((c,))
+            i += 1
+        else:
+            word, i = (word or "") + c, i + 1
+    end_command()
+    return out
+
+
+def _arguments(name: str, words: list) -> tuple:
+    """(what is not an option, the options), values of options left out."""
+    rest, options, i = [], [], 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            return rest + words[i + 1:], options
+        if w.startswith("-") and len(w) > 1:
+            options.append(w)
+            i += w in _VALUED.get(name, ())
+        else:
+            rest.append(w)
+        i += 1
+    return rest, options
+
+
+def _operations(words: list) -> list:
+    """(operation, path, confidence) for one command's words."""
+    while words:
+        name = words[0].rsplit("/", 1)[-1]
+        if re.match(r"[A-Za-z_]\w*=", words[0]):
+            words = words[1:]
+        elif name in _BEFORE:
+            rest = words[1:]
+            while rest and rest[0].startswith("-") and name not in ("!", "{", "}"):
+                rest = rest[2 if rest[0] in _VALUED.get(name, ()) else 1:]
+            words = rest[1:] if name == "timeout" else rest
+        else:
+            break
+    if not words:
+        return []
+    args, options = _arguments(name, words[1:])
+    if name in _READERS:
+        return [("read", a, "medium" if name in ("file", "stat") else "high") for a in args
+                if not (name in ("head", "tail") and re.fullmatch(r"\+?\d+", a))]
+    if name in ("grep", "rg"):
+        given = any(o in ("-e", "-f", "--files") or o.startswith(("-e", "--regexp")) for o in options)
+        return [("read", a, "high") for a in (args if given else args[1:])]
+    if name == "sed":
+        files = args if "-e" in options or "-f" in options else args[1:]
+        inplace = any(re.match(r"-[nErsz]*i|--in-place", o) for o in options)
+        return [("edit" if inplace else "read", a, "high") for a in files]
+    if name == "tee":
+        return [("edit" if "-a" in options else "write", a, "high") for a in args]
+    if name in ("cp", "mv") and len(args) > 1:
+        moved = [("delete", a, "high") for a in args[:-1]] if name == "mv" else []
+        return [("copy" if name == "cp" else "move", args[-1], "high")] + moved
+    if name in ("rm", "rmdir", "unlink"):
+        return [("delete", a, "high") for a in args]
+    if name == "touch":
+        return [("write", a, "medium") for a in args]
+    if name == "mkdir":
+        return [("write", a, "high") for a in args]
+    return []
 
 
 def detect_file_ops(command: str, cwd: str = None) -> list[SoftFileOp]:
     """
     Detect file operations from a Bash command.
 
-    Returns list of SoftFileOp with inferred operations.
+    Returns list of SoftFileOp with inferred operations. A relative path is
+    resolved from where the command had moved with cd; after a cd to a place the
+    text does not say, relative paths are left out.
     """
-    ops = []
+    found = []
 
-    # Normalize command
-    cmd = command.strip()
+    def run(text, here):
+        outer = []
+        for kind, *rest in _read(text):
+            if kind == "(":
+                outer.append(here)
+                continue
+            if kind == ")":
+                here = outer.pop() if outer else here
+                continue
+            words, redirects = rest
+            ops = _operations(words)
+            for operator, target in redirects:
+                if not target.startswith("/dev/"):
+                    ops.append(({"<": "read", "<>": "edit", ">>": "edit", "&>>": "edit"}.get(operator, "write"),
+                                target, "medium"))
+            for op, path, confidence in ops:
+                path = _clean_target(path)
+                if path and (here is not None or cwd is None or path.startswith(("/", "~"))):
+                    found.append(SoftFileOp(_resolve_path(path, here), op, confidence))
+            while words and (words[0] in _BEFORE or re.match(r"[A-Za-z_]\w*=", words[0])):
+                words = words[1:]
+            if words[:1] == ["cd"]:
+                to = _clean_target(words[1]) if len(words) > 1 else "~"
+                here = _resolve_path(to, here) if to and (here or to.startswith(("/", "~"))) else None
+            elif words and words[0].rsplit("/", 1)[-1] in ("bash", "sh", "zsh"):
+                script = next((words[i + 1] for i, w in enumerate(words[:-1]) if re.fullmatch(r"-[a-z]*c", w)), None)
+                if script:
+                    run(script, here)
 
-    # Pattern: heredoc writes
-    # cat << 'EOF' > /path/file
-    # cat <<EOF > file
-    heredoc = re.findall(r"cat\s+<<\s*['\"]?(\w+)['\"]?\s*>\s*([^\s;&|]+)", cmd)
-    for _, filepath in heredoc:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(filepath, cwd),
-            inferred_op="write",
-            confidence="high"
-        ))
-
-    # Pattern: echo/printf redirect (overwrite) - but not >>
-    # echo "..." > /path/file
-    # printf "..." > file
-    echo_write = re.findall(r"(?:echo|printf)\s+.*?(?<!>)>\s*([^\s;&|>]+)", cmd)
-    for filepath in echo_write:
-        if not filepath.startswith("&"):  # skip &1, &2
-            ops.append(SoftFileOp(
-                file_path=_resolve_path(filepath, cwd),
-                inferred_op="write",
-                confidence="medium"
-            ))
-
-    # Pattern: generic overwrite redirect from any command - CMD > file
-    # Catches `cat > file`, `cat > file <<EOF`, `command > out`, etc.
-    # The char before `>` must not be `>` (append), a digit/`&` (fd redirect
-    # like `2>` / `&>`), or `-` (the `->` arrow). Targets that are fd dups
-    # (`&1`) or /dev/* are skipped.
-    generic_write = re.findall(r"(?:^|[^->\d&])>\s*([^\s;&|>]+)", cmd)
-    for filepath in generic_write:
-        if filepath.startswith("&") or filepath.startswith("/dev/"):
-            continue
-        # The generic redirect is the lowest-signal pattern: its `>` may be a
-        # comparison inside a heredoc body or script. Require a path-like token.
-        if not _looks_pathlike(filepath):
-            continue
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(filepath, cwd),
-            inferred_op="write",
-            confidence="medium"
-        ))
-
-    # Pattern: append redirect
-    # echo "..." >> /path/file
-    echo_append = re.findall(r">>\s*([^\s;&|]+)", cmd)
-    for filepath in echo_append:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(filepath, cwd),
-            inferred_op="edit",
-            confidence="medium"
-        ))
-
-    # Pattern: sed in-place
-    # sed -i 's/.../g' file
-    # sed -i.bak 's/.../g' file
-    sed_inplace = re.findall(r"sed\s+-i(?:\.\w+)?\s+['\"]?s.*?['\"]?\s+([^\s;&|]+)", cmd)
-    for filepath in sed_inplace:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(filepath, cwd),
-            inferred_op="edit",
-            confidence="high"
-        ))
-
-    # Pattern: tee (write)
-    # ... | tee /path/file
-    # ... | tee -a /path/file (append)
-    # tee /path/file  (leading pipe optional)
-    tee_write = re.findall(r"\btee\s+(?:-a\s+)?([^\s;&|]+)", cmd)
-    for filepath in tee_write:
-        is_append = "-a" in cmd[:cmd.find(filepath)]
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(filepath, cwd),
-            inferred_op="edit" if is_append else "write",
-            confidence="high"
-        ))
-
-    # Pattern: cp (copy)
-    # cp src dst
-    # cp -r src dst
-    cp_match = re.findall(r"cp\s+(?:-\w+\s+)*([^\s]+)\s+([^\s;&|]+)", cmd)
-    for src, dst in cp_match:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(dst, cwd),
-            inferred_op="copy",
-            confidence="high"
-        ))
-
-    # Pattern: mv (move)
-    # mv src dst
-    mv_match = re.findall(r"mv\s+(?:-\w+\s+)*([^\s]+)\s+([^\s;&|]+)", cmd)
-    for src, dst in mv_match:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(dst, cwd),
-            inferred_op="move",
-            confidence="high"
-        ))
-        # Also track source as "deleted" from original location
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(src, cwd),
-            inferred_op="delete",
-            confidence="high"
-        ))
-
-    # Pattern: rm (delete)
-    # rm file
-    # rm -rf dir
-    rm_match = re.findall(r"rm\s+(?:-\w+\s+)*([^\s;&|]+)", cmd)
-    for filepath in rm_match:
-        if not filepath.startswith("-"):
-            ops.append(SoftFileOp(
-                file_path=_resolve_path(filepath, cwd),
-                inferred_op="delete",
-                confidence="high"
-            ))
-
-    # Pattern: touch (create/update)
-    # touch file
-    touch_match = re.findall(r"touch\s+([^\s;&|]+)", cmd)
-    for filepath in touch_match:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(filepath, cwd),
-            inferred_op="write",
-            confidence="medium"
-        ))
-
-    # Pattern: mkdir (create directory)
-    # mkdir -p /path/dir
-    mkdir_match = re.findall(r"mkdir\s+(?:-\w+\s+)*([^\s;&|]+)", cmd)
-    for dirpath in mkdir_match:
-        ops.append(SoftFileOp(
-            file_path=_resolve_path(dirpath, cwd),
-            inferred_op="write",
-            confidence="high"
-        ))
-
-    # Pattern: python/node writing
-    # python3 script.py > output.txt
-    script_redirect = re.findall(r"(?:python3?|node|ruby)\s+[^\s]+\s+.*?>\s*([^\s;&|>]+)", cmd)
-    for filepath in script_redirect:
-        if not filepath.startswith("&"):
-            ops.append(SoftFileOp(
-                file_path=_resolve_path(filepath, cwd),
-                inferred_op="write",
-                confidence="low"
-            ))
-
-    # ===== READ OPERATIONS =====
-    # Skip heredocs - they look like cat but are writes
-    is_heredoc = bool(re.search(r"<<\s*['\"]?\w+['\"]?", cmd))
-
-    if not is_heredoc:
-        # Pattern: cat file (simple read)
-        # cat /path/file
-        # cat -n /path/file
-        cat_read = re.findall(r"cat\s+(?:-[a-zA-Z]+\s+)*([/~][^\s|><&;]+)", cmd)
-        for filepath in cat_read:
-            if not filepath.startswith("-"):
-                ops.append(SoftFileOp(
-                    file_path=_resolve_path(filepath, cwd),
-                    inferred_op="read",
-                    confidence="high"
-                ))
-
-    # Pattern: head/tail (partial read)
-    # head -30 /path/file
-    # tail -f /path/file
-    for read_cmd in ["head", "tail"]:
-        pattern = rf"{read_cmd}\s+(?:-[a-zA-Z0-9]+\s+)*([/~][^\s|><&;]+)"
-        for filepath in re.findall(pattern, cmd):
-            if not filepath.startswith("-"):
-                ops.append(SoftFileOp(
-                    file_path=_resolve_path(filepath, cwd),
-                    inferred_op="read",
-                    confidence="high"
-                ))
-
-    # Pattern: less/more (pager read)
-    for read_cmd in ["less", "more"]:
-        pattern = rf"{read_cmd}\s+(?:-[a-zA-Z]+\s+)*([/~][^\s|><&;]+)"
-        for filepath in re.findall(pattern, cmd):
-            if not filepath.startswith("-"):
-                ops.append(SoftFileOp(
-                    file_path=_resolve_path(filepath, cwd),
-                    inferred_op="read",
-                    confidence="high"
-                ))
-
-    # Pattern: wc (count read)
-    # wc -l /path/file
-    wc_read = re.findall(r"wc\s+(?:-[a-zA-Z]+\s+)*([/~][^\s|><&;]+)", cmd)
-    for filepath in wc_read:
-        if not filepath.startswith("-"):
-            ops.append(SoftFileOp(
-                file_path=_resolve_path(filepath, cwd),
-                inferred_op="read",
-                confidence="high"
-            ))
-
-    # Pattern: file/stat (metadata read)
-    for read_cmd in ["file", "stat"]:
-        pattern = rf"{read_cmd}\s+(?:-[a-zA-Z]+\s+)*([/~][^\s|><&;]+)"
-        for filepath in re.findall(pattern, cmd):
-            if not filepath.startswith("-"):
-                ops.append(SoftFileOp(
-                    file_path=_resolve_path(filepath, cwd),
-                    inferred_op="read",
-                    confidence="medium"
-                ))
-
-    # Pattern: checksum commands
-    # md5sum /path/file
-    # sha256sum /path/file
-    for hash_cmd in ["md5sum", "sha256sum", "sha1sum", "shasum"]:
-        pattern = rf"{hash_cmd}\s+(?:-[a-zA-Z]+\s+)*([/~][^\s|><&;]+)"
-        for filepath in re.findall(pattern, cmd):
-            if not filepath.startswith("-"):
-                ops.append(SoftFileOp(
-                    file_path=_resolve_path(filepath, cwd),
-                    inferred_op="read",
-                    confidence="high"
-                ))
-
-    # Pattern: grep/rg with file path (search read)
-    # grep "pattern" /path/file
-    # grep -A5 "pattern" /path/file
-    # rg "pattern" /path/file
-    grep_pattern = r"(?:grep|rg)\s+(?:-[a-zA-Z0-9]+\s+)*(?:['\"][^'\"]+['\"]\s+|[^\s\-][^\s]*\s+)([/~][^\s|><&;]+)"
-    for filepath in re.findall(grep_pattern, cmd):
-        if not filepath.startswith("-"):
-            ops.append(SoftFileOp(
-                file_path=_resolve_path(filepath, cwd),
-                inferred_op="read",
-                confidence="high"
-            ))
-
-    # Pattern: sed -n SCRIPT file (read-only range/pattern print)
-    # sed -n '1,120p' README.md
-    # sed -n -e '/start/,/end/p' /repo/config.toml
-    # Keep this intentionally narrower than general sed parsing: -i belongs to
-    # the edit detector above, while scripts fed on stdin have no file target.
-    sed_read = re.findall(
-        r"\bsed\s+-n\s+(?:-e\s+)?(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)\s+([^\s|><&;]+)",
-        cmd,
-    )
-    for filepath in sed_read:
-        if not filepath.startswith("-"):
-            ops.append(SoftFileOp(
-                file_path=_resolve_path(filepath, cwd),
-                inferred_op="read",
-                confidence="high"
-            ))
-
-    # Clean targets and drop tokens that are shell syntax rather than paths
-    # (unexpanded $vars, brace expansion, globs, quotes, trailing punctuation).
-    cleaned = []
-    for op in ops:
-        ct = _clean_target(op.file_path)
-        if ct is None:
-            continue
-        op.file_path = ct
-        cleaned.append(op)
-    ops = cleaned
+    run(command.strip(), cwd)
 
     # Deduplicate by file_path, keeping highest confidence
     seen = {}
     confidence_rank = {"high": 3, "medium": 2, "low": 1}
-    for op in ops:
+    for op in found:
         key = (op.file_path, op.inferred_op)
         if key not in seen or confidence_rank[op.confidence] > confidence_rank[seen[key].confidence]:
             seen[key] = op
@@ -356,6 +312,6 @@ def _resolve_path(filepath: str, cwd: str = None) -> str:
 
     # Relative - use cwd if available
     if cwd:
-        return str(Path(cwd) / filepath)
+        return os.path.normpath(str(Path(cwd) / filepath))
 
     return filepath

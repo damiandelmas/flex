@@ -2,11 +2,11 @@
 
 The Pi module indexes local Pi coding-agent sessions into Flex's shared
 coding-agent substrate. Pi's authority is the versioned JSONL tree under
-`~/.pi/agent/sessions/`; the SQLite cell is a rebuildable query projection.
+`~/.pi/agent/sessions/`; the SQLite database is a rebuildable query projection.
 
 ```bash
 flex init --module pi
-flex search --cell pi "@orient"
+flex search --database pi "@orient"
 ```
 
 Use `--pi-sessions-dir` for a copied corpus or fixture:

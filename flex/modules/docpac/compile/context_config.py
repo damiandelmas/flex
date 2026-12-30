@@ -100,22 +100,19 @@ def load_context_config(corpus_root) -> dict:
             if sc.get(tier):
                 chunking[tier] = {**(chunking.get(tier) or {}), **sc[tier]}
 
-    # Per-flavor split default (fs consolidation — sibling of Seam-3). An obsidian
-    # vault preserves its full-note chunk model when it rides the docpac engine:
-    # route it through `whole` (one node per note) so the migration is
-    # (source_path, position, content)-parity with the frozen full_note baseline,
-    # not a re-chunk. Detection = an explicit context.json `schema.flavor`, else the
-    # canonical `.obsidian/` marker. Only fills the default when the corpus hasn't
-    # declared its own chunking default (explicit config always wins). Non-obsidian
-    # prose is untouched → keeps heading@split_level (docpac's per-heading grain).
+    # Per-flavor split default. An obsidian vault keeps one chunk per note: route
+    # it through `whole` (one node per note). Detection = an explicit context.json
+    # `schema.flavor`, else the canonical `.obsidian/` marker. Only fills the
+    # default when the corpus hasn't declared its own chunking default (explicit
+    # config always wins). Non-obsidian prose keeps heading@split_level.
     flavor = 'prose'
     if ctx.exists() and isinstance(schema, dict) and schema.get('flavor'):
         flavor = schema['flavor']
     elif (Path(corpus_root) / '.obsidian').is_dir():
         flavor = 'obsidian'
     if flavor == 'obsidian' and 'default' not in chunking:
-        # full_note + the note-stem prefix so a migrated vault byte-matches its
-        # instant baseline (`{stem}\n{body}` — the note NAME stays in-content).
+        # full_note + the note-stem prefix, so the note NAME stays in the content
+        # (`{stem}\n{body}`).
         chunking['default'] = {'split': 'whole', 'title_prefix': True}
 
     # validate every declared split against the known dispatch set (coherence cap:

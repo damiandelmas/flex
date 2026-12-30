@@ -1,4 +1,8 @@
-"""Deterministic, pruned discovery for mixed filesystem cells."""
+"""Deterministic discovery for mixed filesystem cells.
+
+What is left out by name is one list, in the config (flex/skip.py), and what a
+database was made to leave out besides (``--exclude``). Nothing is by size.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,9 @@ import os
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+
+from flex import skip
+from flex.skip import skipped
 
 
 MARKDOWN_EXTENSIONS = {".md", ".markdown"}
@@ -17,19 +24,11 @@ SQL_EXTENSIONS = {".sql"}
 TEXT_EXTENSIONS = {
     ".txt", ".rst", ".mdx", ".json", ".jsonl", ".yaml", ".yml", ".toml",
     ".ini", ".cfg", ".conf", ".csv", ".tsv", ".xml", ".html", ".htm",
-    ".css", ".scss", ".sh", ".bash", ".zsh", ".fish", ".env",
+    ".css", ".scss", ".sh", ".bash", ".zsh", ".fish",
     ".properties", ".graphql", ".gql", ".proto", ".dockerfile",
 }
 
-DEFAULT_PRUNE_DIRS = {
-    ".git", ".hg", ".svn", ".obsidian", ".trash", ".cache", ".idea",
-    ".vscode", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
-    ".next", ".nuxt", ".turbo", ".svelte-kit", "__pycache__", "node_modules",
-    "venv", ".venv", "env", "site-packages", "build", "dist", "out", "target",
-    "coverage", "htmlcov",
-}
 CONFIG_FILENAMES = {".flexchunk.json", ".flexpresets.json", ".flexrc"}
-DEFAULT_MAX_FILE_BYTES = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -46,8 +45,8 @@ class FileEntry:
         return self.rel_path
 
 
-def _kind_for(path: Path, size: int, max_file_bytes: int) -> str | None:
-    if path.name in CONFIG_FILENAMES or size > max_file_bytes:
+def _kind_for(path: Path, size: int) -> str | None:
+    if path.name in CONFIG_FILENAMES:
         return None
     suffix = path.suffix.lower()
     if suffix in MARKDOWN_EXTENSIONS:
@@ -59,7 +58,8 @@ def _kind_for(path: Path, size: int, max_file_bytes: int) -> str | None:
     if suffix in TEXT_EXTENSIONS or path.name.lower() in {"dockerfile", "makefile"}:
         return "text"
     try:
-        sample = path.read_bytes()[:8192]
+        with path.open("rb") as handle:
+            sample = handle.read(8192)
     except OSError:
         return None
     if b"\x00" in sample:
@@ -78,7 +78,7 @@ def _excluded(rel: str, patterns: tuple[str, ...]) -> bool:
 
 
 def entry_for_path(root: Path, path: Path, *, exclude: tuple[str, ...] = (),
-                   max_file_bytes: int = DEFAULT_MAX_FILE_BYTES) -> FileEntry | None:
+                   skip_names: tuple[str, ...] | None = None) -> FileEntry | None:
     """Validate one path against the same containment and type policy as the walk."""
     root = Path(root).expanduser().resolve()
     candidate = Path(path).expanduser()
@@ -91,24 +91,21 @@ def entry_for_path(root: Path, path: Path, *, exclude: tuple[str, ...] = (),
     if not resolved.is_file() or candidate.is_symlink():
         return None
     rel = unicodedata.normalize("NFD", resolved.relative_to(root).as_posix())
-    if any(part in DEFAULT_PRUNE_DIRS for part in Path(rel).parts[:-1]):
+    if skipped(rel, skip.names() if skip_names is None else skip_names) or _excluded(rel, tuple(exclude)):
         return None
-    if _excluded(rel, tuple(exclude)):
-        return None
-    kind = _kind_for(resolved, stat.st_size, max_file_bytes)
+    kind = _kind_for(resolved, stat.st_size)
     if kind is None:
         return None
     return FileEntry(root, resolved, rel, kind, stat.st_size, stat.st_mtime_ns)
 
 
-def entries_for_paths(root: Path, paths, *, exclude: tuple[str, ...] = (),
-                      max_file_bytes: int = DEFAULT_MAX_FILE_BYTES) -> tuple[FileEntry, ...]:
+def entries_for_paths(root: Path, paths, *, exclude: tuple[str, ...] = ()) -> tuple[FileEntry, ...]:
     """Resolve an explicit authoritative file set without walking ``root``.
 
     Unlike :func:`walk_files`, every supplied path is a declaration.  A
     missing, unsupported, excluded, outside-root, or duplicate declaration is
     therefore an error rather than an item to skip.  This is the selection
-    seam used by provider-owned cells such as Recall: neighboring files under
+    seam used by provider-owned cells: neighboring files under
     the same root are never discovered implicitly.
     """
     root = Path(root).expanduser().resolve()
@@ -121,9 +118,7 @@ def entries_for_paths(root: Path, paths, *, exclude: tuple[str, ...] = (),
         candidate = Path(raw_path).expanduser()
         if not candidate.is_absolute():
             candidate = root / candidate
-        entry = entry_for_path(
-            root, candidate, exclude=tuple(exclude), max_file_bytes=max_file_bytes,
-        )
+        entry = entry_for_path(root, candidate, exclude=tuple(exclude))
         if entry is None:
             failures.append(str(raw_path))
             continue
@@ -152,7 +147,6 @@ def _extension_rejected(name: str, file_kinds) -> bool:
 
 
 def walk_files(root: Path, *, exclude: tuple[str, ...] = (),
-               max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
                file_kinds: tuple[str, ...] | None = None):
     """Yield supported files in stable root-relative order without following links.
 
@@ -161,17 +155,12 @@ def walk_files(root: Path, *, exclude: tuple[str, ...] = (),
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"filesystem root is not a readable directory: {root}")
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    skip_names = skip.names()
+    for dirpath, _dirnames, filenames in skip.walk(root, skip_names):
         base = Path(dirpath)
-        dirnames[:] = sorted(
-            name for name in dirnames
-            if name not in DEFAULT_PRUNE_DIRS and not (base / name).is_symlink()
-        )
-        for name in sorted(filenames):
+        for name in filenames:
             if file_kinds is not None and _extension_rejected(name, file_kinds):
                 continue
-            entry = entry_for_path(
-                root, base / name, exclude=tuple(exclude), max_file_bytes=max_file_bytes,
-            )
+            entry = entry_for_path(root, base / name, exclude=tuple(exclude), skip_names=skip_names)
             if entry is not None:
                 yield entry

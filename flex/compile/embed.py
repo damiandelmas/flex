@@ -32,8 +32,8 @@ def _has_table(db, name: str) -> bool:
 
 def _resolve_ingest_target(db):
     """Resolve (embed_doc_fn, dim) to embed NEW chunks with, from the cell's
-    `vec:model` tag — routes through the same inline resolver engine.py/
-    execute.py/cli.py use, so ingest never diverges from serving.
+    `vec:model` tag — routes through the resolver the embedding
+    service uses (flex/embedder.py), so ingest never diverges from serving.
 
     minilm / absent -> bundled default embedder @ STORE_DIM (128) — unchanged,
     byte-identical to the legacy path.
@@ -43,7 +43,7 @@ def _resolve_ingest_target(db):
     Unknown explicit tags and missing tagged models fail closed in
     `_query_embedder_for`; falling back would silently mix vector spaces.
     """
-    from flex.engine import _query_embedder_for
+    from flex.embedder import _query_embedder_for
     from flex.onnx.embed import STORE_DIM
 
     tag = _cell_tag(db)
@@ -114,6 +114,120 @@ def ensure_initial_vector_contract(db) -> str | None:
     from flex.limits import declare_cell_window_tokens
     declare_cell_window_tokens(db)
     return "nomic-v1.5-fp32"
+
+
+def made_at(db) -> float | None:
+    """When this database was registered, in seconds; None for one that is not."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime
+
+    from flex import settings
+    try:
+        name = settings.database_of(db)
+        if name is None:
+            return None
+        with closing(sqlite3.connect(f"file:{settings.registry_path()}?mode=ro", uri=True, timeout=10)) as registry:
+            row = registry.execute("SELECT created_at FROM cells WHERE name = ?", (name,)).fetchone()
+        return datetime.fromisoformat(row[0]).timestamp() if row and row[0] else None
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+# Set while a person's Modal run embeds the history (flex/first_history.py).
+RUN_KEY, RUN_QUIET_S = "first_history_run", 600
+
+
+def embedding_order(db, *, whole=False):
+    """The texts without a vector, as (condition, parameters) in the order they are embedded.
+
+    What was written since the database was made comes first, so a new message
+    never waits behind history. Then the newest month, what people and agents
+    said in it, the rest of it, and the month before. Each group is worked out
+    when it is reached. While a Modal run does the history, only the first is
+    given, unless ``whole``.
+    """
+    import time
+    from datetime import datetime, timezone
+
+    from flex.core import get_meta
+
+    waiting = "SELECT max(timestamp) FROM _raw_chunks WHERE embedding IS NULL AND content IS NOT NULL"
+    newest = db.execute(waiting).fetchone()[0]
+    if isinstance(newest, str):         # an older database, with dates as text
+        yield "1", ()
+        return
+    unit = 1000 if (newest or 0) > 1e11 else 1          # Pi's are in milliseconds
+    before, made = None, made_at(db)
+    if made is not None:
+        before = int(made * unit)
+        yield "timestamp >= ?", (before,)
+        if not whole and time.time() - float(get_meta(db, RUN_KEY) or 0) < RUN_QUIET_S:
+            return
+    said = _has_table(db, "_types_message")
+    while True:
+        newest = (db.execute(waiting) if before is None
+                  else db.execute(f"{waiting} AND timestamp < ?", (before,))).fetchone()[0]
+        if newest is None:
+            break
+        day = datetime.fromtimestamp(newest / unit, timezone.utc)
+        start = int(datetime(day.year, day.month, 1, tzinfo=timezone.utc).timestamp() * unit)
+        end = newest + 1 if before is None else before
+        if said:
+            yield ("timestamp >= ? AND timestamp < ? AND EXISTS (SELECT 1 FROM _types_message t "
+                   "WHERE t.chunk_id = _raw_chunks.id AND t.type IN ('user_prompt', 'assistant'))", (start, end))
+        yield "timestamp >= ? AND timestamp < ?", (start, end)
+        before = start
+    yield "timestamp IS NULL", ()
+
+
+def make_vectors(db, *, parts: bool = False) -> None:
+    """Have vectors made for a database that agents write into, such as the Ledger.
+
+    It declares the vector space, and sees to it that a text that is rewritten
+    loses its vector in the same write: search never matches words that are no
+    longer there, and the worker makes the new one. The text itself is never
+    changed. With ``parts`` a text's first paragraph and the rest of it each have
+    a vector of their own (flex/compile/windows.py). Safe to repeat. The
+    database's row in the registry must say `mutable` for the worker to take it up.
+    """
+    from flex.compile.windows import PARTS_KEY, ensure_window_table
+    from flex.core import set_meta
+    from flex.limits import declare_cell_window_tokens
+    from flex.retrieve.vector_generation import ensure_vector_generations
+
+    if _cell_tag(db) is None:
+        if db.execute("SELECT 1 FROM _raw_chunks WHERE embedding IS NOT NULL LIMIT 1").fetchone():
+            raise RuntimeError("this database already has vectors of an undeclared model")
+        # Written where the database keeps its settings now. ensure_initial_vector_contract
+        # would first move them into another table, for which there is no need here.
+        for key, value in (("vec:serve_dim", "256"), ("embedding_model", "nomic-embed-text-v1.5-fp32"),
+                           ("embedding_dim", "768"), ("vec:model", "nomic-v1.5-fp32")):
+            set_meta(db, key, value)
+        declare_cell_window_tokens(db)
+        db.commit()
+    elif _cell_tag(db) != "nomic-v1.5-fp32":
+        raise RuntimeError("this database already has vectors of another model")
+    if parts:
+        set_meta(db, PARTS_KEY, "1")
+    ensure_window_table(db)
+    ensure_vector_generations(db)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_raw_chunks_null_embedding ON _raw_chunks(timestamp) "
+               "WHERE embedding IS NULL AND content IS NOT NULL")
+    # One that sets the text and its vector together has made both, and is left.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS vector_of_old_text AFTER UPDATE OF content ON _raw_chunks
+        WHEN OLD.content IS NOT NEW.content AND NEW.embedding IS NOT NULL AND NEW.embedding IS OLD.embedding
+        BEGIN
+            UPDATE _raw_chunks SET embedding = NULL WHERE id = NEW.id;
+            DELETE FROM _raw_chunk_windows WHERE chunk_id = NEW.id;
+        END""")
+    # INSERT OR REPLACE removes the old row without a word, so the new one clears up too.
+    for name, event, row in (("vector_of_no_text", "DELETE", "OLD"), ("vector_of_new_text", "INSERT", "NEW")):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON _raw_chunks
+            BEGIN
+                DELETE FROM _raw_chunk_windows WHERE chunk_id = {row}.id;
+            END""")
+    set_meta(db, "embed", "true")
 
 
 def embed_new(db, batch_size=128, commit_every=500, enrich_fn=None):
@@ -333,7 +447,7 @@ def _mean_pool_sources(db, sources, commit_every=500):
     whose chunks mix dims (e.g. old MiniLM-128 chunks + newly tag-aware
     Nomic-768 chunks landing in the same _raw_chunks.embedding column) — keeps
     only the dominant dim among that
-    source's chunks, mirroring VectorCache.load_from_db's guard, so np.mean
+    source's chunks, so np.mean
     never sees ragged vectors.
     """
     for idx, (source_id,) in enumerate(sources):

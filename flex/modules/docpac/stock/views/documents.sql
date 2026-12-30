@@ -1,5 +1,5 @@
 -- @name: documents
--- @description: Source-level surface for doc-pac cells. Document metadata with graph intelligence.
+-- @description: Source-level surface for doc-pac databases. Document metadata with graph intelligence.
 
 DROP VIEW IF EXISTS documents;
 CREATE VIEW documents AS

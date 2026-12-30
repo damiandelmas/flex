@@ -1,0 +1,50 @@
+name: The parts we build
+
+# Builds what no maker publishes, the SQLite shell and our small add-ons, for each computer, and keeps them as the
+# run's artifacts. It publishes nothing. What flexsql/PINS.txt names is what such a run made.
+on:
+  push:
+    branches: ["parts/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.computer }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Linux GitHub has: what is built on a newer one does not start on an older one.
+          - { computer: linux-x86_64, os: ubuntu-22.04 }
+          - { computer: linux-arm64, os: ubuntu-22.04-arm }
+          - { computer: macos-arm64, os: macos-15 }
+          - { computer: windows-x86_64, os: windows-2025 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: python flexsql/extensions/build-parts.py --ours
+      - name: Name them for this computer
+        run: |
+          mkdir out
+          for f in flexsql/bin/sqlite3* flexsql/extensions/{eval,fileio,toolrule}.{so,dylib,dll}; do
+            [ -f "$f" ] && cp "$f" "out/${{ matrix.computer }}-$(basename "$f")"
+          done
+          cd out && (sha256sum * 2>/dev/null || shasum -a 256 *)
+          "./$(ls | grep sqlite3)" :memory: "select sqlite_version()"
+          if command -v objdump >/dev/null && [ "${{ runner.os }}" = Linux ]; then objdump -T *sqlite3 | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parts-${{ matrix.computer }}
+          path: out/

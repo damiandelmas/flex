@@ -1,0 +1,32 @@
+# The outside parts flexSQL needs, for each computer, as fetch_binaries.py reads them:
+#   PART computer path sha256-of-the-download address
+# Built by .github/workflows/parts.yml and published as a release of this repository: the SQLite 3.53.4 shell, eval,
+# fileio and toolrule. So is a faster vec0 for processors with AVX2 and FMA (extensions/build-vec0.sh); a computer
+# without those takes the maker's (linux-x86_64-plain). From their makers: sqlite-vec 0.1.9 (MIT or Apache-2.0), sqlite-ai 1.0.8 (Apache-2.0),
+# Qdrant 1.21.0 (Apache-2.0) and the model nomic-embed-text-v1.5 (Apache-2.0). SQLite is in the public domain.
+# PART any models/nomic-embed-text-v1.5.f32.gguf ed3a84b570c5513bfd6bfe0ed4cdc8d5a5de5c6b5029fbbc2822d59fc893c1f8 https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.f32.gguf
+# PART linux-x86_64 extensions/vec0.so ad258a865fd2d2093b7daf3e5013cc236c4780f6571717668c929c929d2247cc https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v1/vec0.so
+# PART linux-x86_64 extensions/ai.so df87eb7ce133296a49ccd8733529c84cb24b12ca5341767f262704530a0ede17 https://github.com/sqliteai/sqlite-ai/releases/download/1.0.8/ai-linux-cpu-x86_64-1.0.8.tar.gz
+# PART windows-x86_64 extensions/vec0.dll 51581189d52066b4dfc6631f6d7a3eab7dedc2260656ab09ca97ab3fb8165983 https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-windows-x86_64.tar.gz
+# PART windows-x86_64 extensions/ai.dll a337ddaddca80fae99a9d2a31ca0874fe37c0fe3e8d3ef6d8c7f44d982dbe0c7 https://github.com/sqliteai/sqlite-ai/releases/download/1.0.8/ai-windows-cpu-x86_64-1.0.8.tar.gz
+# PART windows-x86_64 bin/qdrant.exe 204f52da70a6dc6b2efb8e28566a622c5cc5dad8b869578543d6c03c3677446a https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-x86_64-pc-windows-msvc.zip
+# PART linux-x86_64-plain extensions/vec0.so b959baa1d8dc88861b1edb337b8587178cdcb12d60b4998f9d10b6a82052d5d7 https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz
+# PART linux-x86_64 bin/qdrant 3d31e85e54cf6e461680dafdbe7d45ac6e16635ba6e7fa721e1b65c707d03e69 https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-x86_64-unknown-linux-musl.tar.gz
+# PART linux-arm64 extensions/vec0.so ea03d39541e478fab5974253c461e1cb5d77742f69e40cf96e3fad5bc309a37c https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-linux-aarch64.tar.gz
+# PART linux-arm64 extensions/ai.so 512c306f6fe1cc3d99e7ebc3e6af1e0c426e58ebb658d78e92dead94a719351a https://github.com/sqliteai/sqlite-ai/releases/download/1.0.8/ai-linux-cpu-arm64-1.0.8.tar.gz
+# PART linux-arm64 bin/qdrant dbd156b5242d99c132e29bf51d23fa54e2aa6dc6cb8efdb3d203703a201a1556 https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-aarch64-unknown-linux-musl.tar.gz
+# PART macos-arm64 extensions/vec0.dylib 8282126333399ddfe98bbbcc7a1936e7252625aac49df056a98be602e46bfd29 https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-macos-aarch64.tar.gz
+# PART macos-arm64 extensions/ai.dylib 56847613698b824980eb3ec98aedc4216846b28b5768094f2e885a6208065fce https://github.com/sqliteai/sqlite-ai/releases/download/1.0.8/ai-macos-arm64-1.0.8.tar.gz
+# PART macos-arm64 bin/qdrant 42fa18e85665494fa2df53581f7ef109a3a80b09ff3442e635ca7968cf1ee7b7 https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-aarch64-apple-darwin.tar.gz
+# PART linux-arm64 extensions/eval.so 06eb16950aa764c77e7bec2c56eb36267cf12a09aade36461e65a8da1667ddd4 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/linux-arm64-eval.so
+# PART linux-arm64 extensions/fileio.so 91d389b0856b3db21a9ffe4c0d449229977ffffad1261c9564737722d660bb52 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/linux-arm64-fileio.so
+# PART linux-arm64 bin/sqlite3 8bf333336a2ebf97fae54bd60a3bd7e94829a52930e37518ee0ffdda9cffa588 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/linux-arm64-sqlite3
+# PART linux-x86_64 extensions/eval.so 222fe10d5760043ced6ea59177e8e686b312b6df4170255006c55ad7967a4735 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/linux-x86_64-eval.so
+# PART linux-x86_64 extensions/fileio.so d8985ceef9e15b9df2dc574f65e985f4e31bab909067895463e277afcd449f29 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/linux-x86_64-fileio.so
+# PART linux-x86_64 bin/sqlite3 6a07b5231b1be5341aa5882b643a99495fb4a0d3595f486e916e7c559fc2f10e https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/linux-x86_64-sqlite3
+# PART macos-arm64 extensions/eval.dylib 9ea8905514eba47a9e7605fa2a151a4f09e4bda962d13a161fabd6b5312f90fe https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/macos-arm64-eval.dylib
+# PART macos-arm64 extensions/fileio.dylib f46997d12dd68360c52c28f7901436ae2caee7a72757cd3d8f7e62a8e7be95f4 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/macos-arm64-fileio.dylib
+# PART macos-arm64 bin/sqlite3 693e50765fc6cf7f33e1c2b142871c6ad17eaea860ea0623921a055e329fc107 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/macos-arm64-sqlite3
+# PART windows-x86_64 extensions/eval.dll 9952c33616a88e97b3a0d0df111be3508e09b2407175bb624aa6e441e412eb9a https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/windows-x86_64-eval.dll
+# PART windows-x86_64 bin/sqlite3.exe 7ee0985bf89f0e24da3bcfe30e5cf79b0dabaf9ca835c2129aedbfe252bf651d https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/windows-x86_64-sqlite3.exe
+# PART windows-x86_64 extensions/toolrule.dll fdede56c7a6052725c4eda88526d00464b90cc6d7348bceba3028bfdfd163919 https://github.com/damiandelmas/flex/releases/download/flexsql-bin-v2/windows-x86_64-toolrule.dll

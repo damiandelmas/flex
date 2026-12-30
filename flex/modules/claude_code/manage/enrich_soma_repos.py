@@ -11,6 +11,7 @@ Derives the user's own git repos from what's already captured in the cell:
 No filesystem crawl. No downloaded/vendored repos. Cell is the source of truth.
 """
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -45,11 +46,14 @@ def _git_roots_from_cell(db) -> set[str]:
     dirs: set[str] = set()
     for (path,) in rows:
         p = Path(path)
-        dirs.add(str(p.parent if not p.is_dir() else p))
+        try:
+            dirs.add(str(p.parent if not p.is_dir() else p))
+        except OSError:
+            continue                    # a place this user may not look into
 
     roots: set[str] = set()
     for d in dirs:
-        if Path(d).exists():
+        if os.path.exists(d):
             root = git_root_from_path(d)
             if root:
                 roots.add(root)

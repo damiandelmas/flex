@@ -1,12 +1,9 @@
 """Active-model tag — thin reader/writer for `vec:model`/`vec:serve_dim`
 keys that select which embedder serves a cell's queries.
 
-The multi-model `_embeddings` store this module used to own is retired
-(single named vector representation per (id, kind, model)). Serving now reads
+There is one named vector representation per (id, kind, model). Serving reads
 `_raw_chunks.embedding`/`_raw_sources.embedding` directly, Matryoshka-sliced
-to `vec:serve_dim` at load (see engine.build_vec_state /
-flex.retrieve.vec_ops.VectorCache.load_from_db). This module only remains as
-the tag: `active_model`/`set_active_model` flip which embedder a cell's
+to `vec:serve_dim`. This module is only the tag: `active_model`/`set_active_model` flip which embedder a cell's
 queries (and, via compile/embed.py, its new ingest) use — a metadata write,
 not a data migration.
 """
@@ -41,15 +38,3 @@ def set_active_model(
     if commit:
         db.commit()
 
-
-def active_model(db) -> str | None:
-    from flex.core import get_meta
-
-    return get_meta(db, "vec:model")
-
-
-def _serve_dim(db) -> int | None:
-    from flex.core import get_meta
-
-    value = get_meta(db, "vec:serve_dim")
-    return int(value) if value else None

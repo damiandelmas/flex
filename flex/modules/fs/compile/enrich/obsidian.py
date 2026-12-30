@@ -5,7 +5,7 @@ obsidian-specific metadata — wikilinks, dataview fields, tags, aliases — is 
 UNIFORM ADDITIVE ENRICHMENT applied as a post-compile pass. It only ADDS rows to
 the four enrichment tables below; it MUST NEVER mutate `_raw_chunks`
 content/boundaries, `_edges_source`, `_types_docpac`, or `_raw_sources` content.
-This is the parity guardrail: the invariant projection (source_path, position,
+The invariant projection (source_path, position,
 content) is byte-identical before and after enrichment.
 
 The only tables this module writes:

@@ -19,9 +19,8 @@ Per-cell procedure:
      `_raw_chunks.embedding`; mean-pool `_raw_sources.embedding`. Batched +
      committed periodically; resumable via `length(embedding) != 768*4`.
   7. Verify the TMP: `PRAGMA quick_check == ok`; every chunk embedding is
-     3072 bytes; count matches; a live `vec_ops(...)` probe (registered the
-     same way `engine.build_vec_state`/`register_vec_udf` do) returns a sane
-     self-similarity hit. The tag is stamped on the TMP just before this probe
+     3072 bytes; count matches; a search through flexSQL finds a chunk by its
+     own text. The tag is stamped on the TMP just before this probe
      so the probe queries in the same space the swapped-in live file will
      serve — by the time `os.replace` runs, the file becoming live already
      carries `vec:model=nomic-v1.5-fp32`/`vec:serve_dim=256`.
@@ -52,7 +51,7 @@ STORE_MODEL = "nomic-v1.5-fp32"
 STORE_DIM = 768      # native Nomic dim — what gets stored in `_raw_chunks.embedding`
 SERVE_DIM = 256      # Matryoshka slice served at query time (`vec:serve_dim`).
                      # 256 is the measured quality peak (recall@5 0.97 vs 0.95 @128,
-                     # flat 256->768); engine.build_vec_state reads the per-cell
+                     # flat 256->768); a search reads the per-cell
                      # `vec:serve_dim` and the query embedder matches it.
 
 _DRAIN_SETTLE_S = 1.0   # best-effort settle window for an in-flight embed_new() commit
@@ -100,7 +99,7 @@ def _chunk_counts(db_path: Path, full_reembed: bool = False) -> tuple[int, int]:
     when `full_reembed` is True (same-width space conversion, e.g. int8 ->
     fp32) — every row is "pending" regardless of its current byte length, or
     a dry-run would misreport 0 pending on a cell about to be fully
-    re-embedded (the same width-blindness class as the _reembed_chunks bug)."""
+    re-embedded."""
     conn = sqlite3.connect(str(db_path))
     try:
         total = conn.execute("SELECT COUNT(*) FROM _raw_chunks").fetchone()[0]
@@ -132,7 +131,7 @@ def _migration_eligibility(db_path: Path) -> tuple[bool, str | None]:
         except sqlite3.OperationalError:
             row = None
         if row and str(row[0]).strip().lower() in {'false', '0', 'off', 'no'}:
-            return False, "cell is structural-only (embed=false)"
+            return False, "database is structural-only (embed=false)"
         return True, None
     finally:
         conn.close()
@@ -191,18 +190,18 @@ def _remove_stale_memmaps(db_path: Path) -> None:
 
 
 def _get_nomic_embed_doc():
-    """Resolve the Nomic fp32 document-embed function the same way engine.py's
-    `_query_embedder_for` resolver does — reuses its lazy singleton + the
+    """Resolve the Nomic fp32 document-embed function the way
+    `flex.embedder._query_embedder_for` does — reuses its lazy singleton + the
     explicit exists-guard, rather than constructing a second embedder or
     reaching into a separate model registry. This is the portable local CPU
     migration path used by the public CLI."""
-    from flex import engine as _engine
+    from flex import embedder
 
-    if not _engine._NOMIC_FP32_MODEL_PATH.exists():
+    if not embedder._NOMIC_FP32_MODEL_PATH.exists():
         raise RuntimeError(
-            f"Nomic fp32 model not found at {_engine._NOMIC_FP32_MODEL_PATH} — cannot reembed. "
+            f"Nomic fp32 model not found at {embedder._NOMIC_FP32_MODEL_PATH} — cannot reembed. "
             "Install the model or run on a box that has it.")
-    emb = _engine._get_nomic_fp32_embedder()
+    emb = embedder._get_nomic_fp32_embedder()
 
     def embed_doc(texts, **kw):
         return emb.encode(texts, prefix="search_document: ", matryoshka_dim=STORE_DIM, **kw)
@@ -225,11 +224,11 @@ def _reembed_chunks(conn, embed_doc_fn, batch_size: int, commit_every: int,
       regardless of current width. MANDATORY whenever source and target are
       BOTH already at STORE_DIM width — e.g. int8 (nomic-v1.5, native 768d/
       3072 bytes) -> fp32 (nomic-v1.5-fp32, native 768d/3072 bytes). Width
-      cannot discriminate two same-width spaces: the old width-only WHERE
-      selected ZERO rows on an already-768d int8 cell, then the caller
-      unconditionally stamped `nomic-v1.5-fp32` on int8-valued vectors — a
-      silent no-op conversion that left the cell in exactly the mixed-space
-      state the tag exists to prevent. `reembed_cell` decides which mode
+      cannot discriminate two same-width spaces: a width-only WHERE
+      selects ZERO rows on an already-768d int8 cell, and stamping
+      `nomic-v1.5-fp32` on its int8-valued vectors is a silent no-op
+      conversion that leaves the cell in exactly the mixed-space state the
+      tag exists to prevent. `reembed_cell` decides which mode
       applies from the cell's CURRENT tag, not from measuring width. Full
       mode is not resumable across separate `reembed_cell` invocations (the
       cursor is local to this call) but that costs nothing: it only ever
@@ -350,8 +349,8 @@ def _verify_tmp(conn, name: str | None, embed_doc_fn=None) -> tuple[bool, str]:
     `embed_doc_fn`, when given, is the SAME target-space embedder the run
     just used to write `_raw_chunks.embedding` — required for the sample
     cosine structural guard (see `_verify_sample_cosine`). Callers that don't
-    pass one (or whose embed_doc_fn is unavailable) skip that guard and rely
-    on the weaker vec_ops probe alone — kept for backward compatibility, but
+    pass one (or whose embed_doc_fn is unavailable) skip that guard and
+    the search probe — kept for backward compatibility, but
     every real caller in this repo now passes embed_doc_fn."""
     row = conn.execute("PRAGMA quick_check").fetchone()
     if not row or row[0] != "ok":
@@ -366,40 +365,23 @@ def _verify_tmp(conn, name: str | None, embed_doc_fn=None) -> tuple[bool, str]:
 
     total = conn.execute("SELECT COUNT(*) FROM _raw_chunks").fetchone()[0]
     if total == 0:
-        return True, "ok (empty cell)"
+        return True, "ok (empty database)"
 
     if embed_doc_fn is not None:
         ok, reason = _verify_sample_cosine(conn, embed_doc_fn)
         if not ok:
             return False, reason
 
-    probe_row = conn.execute(
-        "SELECT content FROM _raw_chunks WHERE content IS NOT NULL "
-        "AND length(content) > 0 ORDER BY id LIMIT 1"
-    ).fetchone()
-    if not probe_row:
-        return True, "ok (no probeable content)"
-
-    result = _probe_vec_ops(conn, name, probe_row[0])
-    # materialize_vec_ops populates a TEMP TABLE via executemany, which opens
-    # an implicit write transaction (Python sqlite3's default isolation_level)
-    # that is never otherwise committed on this connection. Left open, it
-    # blocks the caller's subsequent `PRAGMA wal_checkpoint(TRUNCATE)` with
-    # "database table is locked" — close it out here so verify never leaves
-    # the connection mid-transaction regardless of the probe's outcome.
-    try:
-        conn.commit()
-    except sqlite3.Error:
-        pass
-    return result
+    conn.commit()  # flexSQL reads the file from its own process
+    path = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+    return _probe_search(path, embed_doc_fn) if embed_doc_fn is not None else (True, "ok (no embedder given, not searched)")
 
 
 def _verify_sample_cosine(conn, embed_doc_fn, sample_n: int = SAMPLE_VERIFY_N) -> tuple[bool, str]:
     """THE structural guard against a silent no-op/wrong-space conversion
-    (the class of bug that let an int8 cell get stamped `nomic-v1.5-fp32`
-    with its int8 vectors untouched — the old vec_ops probe's 0.5 threshold
-    is far too loose to catch that: int8-vs-fp32 cosine is ~0.96, comfortably
-    above 0.5).
+    (an int8 cell stamped `nomic-v1.5-fp32` with its int8 vectors untouched;
+    a loose threshold such as 0.5 cannot catch that: int8-vs-fp32 cosine is
+    ~0.96).
 
     Samples >= `sample_n` chunks (or all of them, if fewer), re-embeds their
     STORED content with the TARGET embedder (the same one the run just wrote
@@ -443,38 +425,26 @@ def _verify_sample_cosine(conn, embed_doc_fn, sample_n: int = SAMPLE_VERIFY_N) -
     return True, f"ok (sample cosine min={min_cos:.6f}, n={len(ids)})"
 
 
-def _probe_vec_ops(conn, name: str | None, probe_text: str) -> tuple[bool, str]:
-    """A live `vec_ops(...)` sanity check on the TMP, scored by the same SQL
-    statement serving uses (over the copy's own embeddings).
-    Queries with an existing chunk's own content — a healthy Nomic column
-    should return that same chunk as a strong (near-1.0) top hit; a corrupt
-    or wrong-space column will not."""
+def _probe_search(path: str | Path, embed_doc_fn) -> tuple[bool, str]:
+    """Search the copy by meaning through flexSQL: a chunk's text, embedded afresh, must find that chunk.
+
+    A copy whose vectors are another model's, or nobody's, does not find it."""
+    from flex.flexsql import rows
+
     try:
-        from flex.retrieve import vec_sql
-        from flex.retrieve.execute import execute as _execute
-
-        # The copy is not in the serving store: score its own embeddings, by the
-        # same SQL statement serving uses.
-        if not vec_sql.register_for_cell(conn, store_path=""):
-            return False, "vec_ops probe: the copy has no usable vector space"
-
-        # Legacy vec_ops form (table, raw query text) — no modifier-token DSL
-        # parsing, so arbitrary chunk content is safe to embed verbatim.
-        escaped = probe_text[:200].replace("'", "''")
-        sql = ("SELECT v.id, v.score FROM vec_ops('_raw_chunks', '" + escaped + "') v "
-               "ORDER BY v.score DESC LIMIT 3")
-        rows = _execute(conn, sql)
-        if isinstance(rows, dict) and rows.get("error"):
-            return False, f"vec_ops probe error: {rows['error']}"
-        if not rows:
-            return False, "vec_ops probe returned 0 rows"
-
-        top_score = rows[0].get("score")
-        if top_score is None or top_score < 0.5:
-            return False, f"vec_ops probe: top score too low ({top_score})"
-        return True, "ok"
-    except Exception as e:
-        return False, f"vec_ops probe raised: {e}"
+        first = rows(path, "SELECT content FROM _raw_chunks WHERE embedding IS NOT NULL AND length(content) > 0 ORDER BY id LIMIT 1")
+        if not first:
+            return True, "ok (no probeable content)"
+        asked = np.asarray(embed_doc_fn([first[0]["content"]]), dtype=np.float32).reshape(-1)
+        found = rows(path, f"""
+            WITH q AS MATERIALIZED (SELECT vec_normalize(vec_slice(vec_f32(X'{asked.tobytes().hex()}'), 0, {SERVE_DIM})) AS v)
+            SELECT c.id AS id, 1 - pow(vec_distance_l2(vec_normalize(vec_slice(c.embedding, 0, {SERVE_DIM})), q.v), 2) / 2 AS score
+            FROM _raw_chunks AS c, q WHERE c.embedding IS NOT NULL ORDER BY score DESC, c.id LIMIT 1""")
+    except Exception as error:
+        return False, f"search probe: {error}"
+    if not found or found[0]["score"] is None or found[0]["score"] < SAMPLE_VERIFY_MIN_COS:
+        return False, f"search probe: a chunk was not found by its own text ({found})"
+    return True, "ok"
 
 
 def reembed_cell(cell_name_or_path, dry_run: bool = False, force: bool = False,
@@ -498,7 +468,7 @@ def reembed_cell(cell_name_or_path, dry_run: bool = False, force: bool = False,
     name, db_path = _resolve_cell(cell_name_or_path)
     if db_path is None:
         return {"cell": str(cell_name_or_path), "status": "error",
-                "reason": f"cell not found: {cell_name_or_path}"}
+                "reason": f"database not found: {cell_name_or_path}"}
     if not db_path.exists():
         return {"cell": name, "status": "error", "reason": f"db file missing: {db_path}"}
 
@@ -528,7 +498,7 @@ def reembed_cell(cell_name_or_path, dry_run: bool = False, force: bool = False,
                   "eta_seconds": eta_s}
         if total > 5000:
             result["note"] = (
-                "large cell — reembed runs a while in the background; the cell keeps "
+                "large database — reembed runs a while in the background; the database keeps "
                 f"serving {current_model or 'minilm'} until the swap completes")
         return result
 

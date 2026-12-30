@@ -1,8 +1,6 @@
 .git
 venv
 dist
-!dist/
-!dist/getflex-*.whl
 build
 *.egg-info
 __pycache__

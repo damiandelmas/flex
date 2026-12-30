@@ -106,12 +106,12 @@ def rebuild_chunk_type(db, type_table: str, type_column: str) -> int:
 MODULE_TYPE_SOURCES = {
     '_types_reddit': 'post_type',
     '_types_hn': 'item_type',
+    '_types_lobsters': 'item_type',
+    '_types_x': 'tweet_type',
+    '_types_devto': 'item_type',
+    '_types_bluesky': 'item_type',
+    '_types_people': 'item_type',
 }
-try:
-    from flex.modules.registry_ext import CHUNK_TYPE_SOURCES as _EXT_TYPE_SOURCES
-except ImportError:
-    _EXT_TYPE_SOURCES = {}
-MODULE_TYPE_SOURCES.update(_EXT_TYPE_SOURCES)
 
 
 def heal_missing_chunk_type_rows(db, batch_size: int = 5000) -> int:

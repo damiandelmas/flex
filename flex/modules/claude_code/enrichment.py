@@ -5,10 +5,8 @@ source/file/delegation graphs, fingerprints, repo attribution, community
 labels — plus preset + view installation. Exposed here (not hidden in
 install.py) so other coding-agent modules can reuse the pipeline in place.
 
-Historical name: `claude_code.install._run_enrichment_quiet`. Promoted to
-public; `cell_type` + `skip_delegation` added. CC defaults preserve
-original behavior; `claude_code/install.py::_run_enrichment_quiet` is now
-a back-compat shim that forwards here.
+`claude_code/install.py::_run_enrichment_quiet` is a back-compat shim that
+forwards here.
 """
 
 from __future__ import annotations
@@ -16,6 +14,13 @@ from __future__ import annotations
 import contextlib
 import io
 import sqlite3
+
+
+def _has_rollup(conn: sqlite3.Connection) -> bool:
+    try:
+        return conn.execute("SELECT 1 FROM _enrich_chunk_rollup LIMIT 1").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
 
 
 def run_enrichment(
@@ -54,17 +59,31 @@ def run_enrichment(
         ("warmup types",     lambda: rebuild_warmup_types(conn)),
         ("source pooling",   lambda: reembed_sources(conn)),
         ("source graph",     lambda: rebuild_source_graph(conn)),
-        ("file graph",       lambda: rebuild_file_graph(conn)),
     ]
     if not skip_delegation:
         steps.append(("delegation graph", lambda: rebuild_delegation_graph(conn)))
-    steps.append(("chunk rollup",   lambda: rebuild_chunk_rollup(conn)))
+    # What readers use comes first: the job has a time limit, and on a busy day
+    # the later steps may be cut off.
+    steps.append(("repo attribution", lambda: run_repo_project(conn)))
+    steps.append(("file graph",       lambda: rebuild_file_graph(conn)))
+    # The Claude Code loader keeps each row's rollup as it stores it. Rewriting
+    # every row holds the write lock for minutes on a large database, and new
+    # messages wait; so it is built here only where there is none yet.
+    if cell_type != "claude-code" or not _has_rollup(conn):
+        steps.append(("chunk rollup", lambda: rebuild_chunk_rollup(conn)))
+    # Fingerprints last: a backlog of them can use up the job's time.
     steps.extend([
-        ("fingerprints",     lambda: run_fingerprints(conn)),
         ("repo registry",    lambda: _register_soma_repos(conn)),
-        ("repo attribution", lambda: run_repo_project(conn)),
         ("community labels", lambda: rebuild_community_labels(conn)),
+        ("fingerprints",     lambda: run_fingerprints(conn)),
     ])
+
+    # A database can declare that it keeps no session graph and no fingerprints,
+    # as it can declare that it has no vectors: on a large one the graph reads
+    # every vector.
+    from flex.core import get_meta
+    if get_meta(conn, "graph") in {"false", "0"}:
+        steps = [s for s in steps if s[0] not in ("source pooling", "source graph", "community labels", "fingerprints")]
 
     failures: list[str] = []
     buf = io.StringIO()
@@ -74,7 +93,11 @@ def run_enrichment(
                 progress_cb(step)
             try:
                 fn()
+                # A step may end on a log row of its own. Left open, it would
+                # hold the write lock through all the next step works out.
+                conn.commit()
             except Exception:
+                conn.rollback()
                 failures.append(step)
 
         if progress_cb:
@@ -97,6 +120,10 @@ def run_enrichment(
                 install_views(conn, view_dir)
             regenerate_views(conn)
             conn.commit()
+            # The views over Claude Code's own records, when a file has changed;
+            # a database that does not keep those records gets none.
+            from flex.modules.claude_code.compile.worker import install_native_views
+            install_native_views(conn, force=True)
         except Exception:
             failures.append("views")
 

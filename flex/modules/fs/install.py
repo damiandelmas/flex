@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 
 
 CLI_NAME = "filesystem"
-MODULE_SUMMARY = "compile a mixed folder into one embedded, watched filesystem cell"
+MODULE_SUMMARY = "compile a mixed folder into one embedded, watched filesystem database"
 MODULE = {
     "cell_type": "filesystem",
     "maturity": "stable",
@@ -30,22 +31,22 @@ def _add_arg(parser, *flags, **kwargs) -> None:
 
 def register_args(parser) -> None:
     _add_arg(parser, "--path", default=None, help="Folder to compile")
-    _add_arg(parser, "--name", default=None, help="Cell name (default: folder name)")
-    _add_arg(parser, "--description", default=None, help="Cell description")
+    _add_arg(parser, "--name", default=None, help="Database name (default: folder name)")
+    _add_arg(parser, "--description", default=None, help="Database description")
     _add_arg(parser, "--obsidian", action="store_true",
-             help="Add Obsidian tags, aliases, Dataview, and wikilink semantics")
+             help="flex-wiki: read the folder as an Obsidian vault (known by itself where .obsidian is)")
     _add_arg(parser, "--minimal-presets", action="store_true",
              help="Keep only @orient; use SQL and retrieval primitives for the rest")
     _add_arg(parser, "--exclude", action="append", default=[],
              help="Exclude a path or filename pattern (repeatable)")
     _add_arg(parser, "--no-watch", action="store_true",
-             help="Build a static cell instead of keeping it current")
+             help="Build a static database instead of keeping it current")
     _add_arg(parser, "--no-mcp", action="store_true",
              help="Do not install Claude MCP configuration or Flex skills")
     _add_arg(parser, "--structural", action="store_true",
-             help="No-embed structural profile with a persisted multi-root recipe")
+             help=argparse.SUPPRESS)      # --module filesystem: several folders, no vectors
     _add_arg(parser, "--selection", action="append", default=[], metavar="PATH",
-             help="Additional root for --structural (repeatable)")
+             help=argparse.SUPPRESS)
 
 
 def _slug(value: str) -> str:
@@ -67,13 +68,40 @@ def _resolve_root(args) -> Path:
     return root
 
 
-def run(args, console) -> None:
-    """Create, populate, register, and teach one mixed filesystem cell."""
+def configure_runtime(cell_name: str, args, console, skills=("flex",)) -> None:
+    """Start what keeps a new database current and lets an agent ask it."""
     from flex.cli import (
         _install_claude_assets, _install_launchd, _install_systemd,
         _patch_claude_json, _runtime_setup_enabled,
         _start_services_direct, _verify_services,
     )
+
+    install_mcp = not getattr(args, "no_mcp", False)
+    if not _runtime_setup_enabled():
+        console.print("  runtime             [dim]externally managed[/dim]")
+        console.print(
+            f"  Query               [bold]flex search --database {cell_name} \"@orient\"[/bold]"
+        )
+        return
+    if install_mcp:
+        _install_claude_assets(skills)
+    if sys.platform != "win32":
+        _install_systemd() or _install_launchd()
+        time.sleep(1)
+        worker_ok, mcp_ok = _verify_services()
+        if not worker_ok or not mcp_ok:
+            _start_services_direct()
+    if install_mcp:
+        _patch_claude_json()
+    else:
+        console.print("  MCP                 [yellow]not configured (--no-mcp)[/yellow]")
+    console.print(
+        f"  Query               [bold]flex search --database {cell_name} \"@orient\"[/bold]"
+    )
+
+
+def run(args, console) -> None:
+    """Create, populate, register, and teach one mixed filesystem cell."""
     from flex.modules.fs.compile.schema import (
         FILESYSTEM_SCHEMA_DDL, ensure_document_vector_contract,
         validate_document_profile,
@@ -83,31 +111,9 @@ def run(args, console) -> None:
     from flex.retrieve.embeddings import set_active_model
     from flex.sdk import create, register
 
-    def configure_runtime(cell_name: str) -> None:
-        install_mcp = not getattr(args, "no_mcp", False)
-        if not _runtime_setup_enabled():
-            console.print("  runtime             [dim]externally managed[/dim]")
-            console.print(
-                f"  Query               [bold]flex search --cell {cell_name} \"@orient\"[/bold]"
-            )
-            return
-        if install_mcp:
-            _install_claude_assets(("flex",))
-        if sys.platform != "win32":
-            _install_systemd() or _install_launchd()
-            time.sleep(1)
-            worker_ok, mcp_ok = _verify_services()
-            if not worker_ok or not mcp_ok:
-                _start_services_direct()
-        if install_mcp:
-            _patch_claude_json()
-        else:
-            console.print("  MCP                 [yellow]not configured (--no-mcp)[/yellow]")
-        console.print(
-            f"  Query               [bold]flex search --cell {cell_name} \"@orient\"[/bold]"
-        )
-
     root = _resolve_root(args)
+    wiki = getattr(args, "_profile", None) == "wiki"
+    label = "flex-wiki" if wiki else "filesystem"
     structural = bool(getattr(args, "structural", False))
     if structural:
         from flex.modules.fs.compile.structural import install_cell
@@ -117,7 +123,7 @@ def run(args, console) -> None:
         name = getattr(args, "name", None) or _slug(root.name)
         if resolve_cell(name) is not None:
             raise SystemExit(
-                f"filesystem: cell {name!r} already exists; choose --name for a new cell"
+                f"filesystem: database {name!r} already exists; choose --name for a new database"
             )
         lifecycle = "static" if getattr(args, "no_watch", False) else "watch"
         description = (getattr(args, "description", None)
@@ -128,22 +134,23 @@ def run(args, console) -> None:
         )
         console.print(f"  filesystem structural  [green]{indexed} files[/green]")
         console.print("  embeddings              [yellow]off[/yellow]")
-        configure_runtime(name)
+        configure_runtime(name, args, console)
         return
     if getattr(args, "embed", False) and getattr(args, "no_embed", False):
-        raise SystemExit("filesystem: --embed and --no-embed conflict")
+        raise SystemExit(f"{label}: --embed and --no-embed conflict")
     embed_enabled = not bool(getattr(args, "no_embed", False))
     if embed_enabled and not getattr(args, "_model_ok", True):
         raise SystemExit(
-            "filesystem: the Nomic model is unavailable; rerun `flex init` online "
+            f"{label}: the Nomic model is unavailable; rerun `flex init` online "
             "or choose --no-embed"
         )
     name = getattr(args, "name", None) or _slug(root.name)
     if resolve_cell(name) is not None:
         raise SystemExit(
-            f"filesystem: cell {name!r} already exists; choose --name for a new cell"
+            f"{label}: database {name!r} already exists; choose --name for a new database"
         )
-    description = getattr(args, "description", None) or f"{name} — filesystem at {root}"
+    description = getattr(args, "description", None) or (
+        f"{name} — Markdown at {root}" if wiki else f"{name} — filesystem at {root}")
     obsidian = bool(getattr(args, "obsidian", False))
     exclude = list(getattr(args, "exclude", None) or [])
     kinds_value = getattr(args, "_filesystem_file_kinds", None)
@@ -152,10 +159,13 @@ def run(args, console) -> None:
     minimal_presets = bool(getattr(args, "minimal_presets", False))
 
     db = create(name, description, cell_type="filesystem", schema=FILESYSTEM_SCHEMA_DDL)
+    if wiki:
+        from flex.modules.wiki.schema import WIKI_SCHEMA_DDL
+        db.executescript(WIKI_SCHEMA_DDL)
     db_path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     try:
         metadata = {
-            "profile": "filesystem",
+            "profile": "wiki" if wiki else "filesystem",
             "cell_type": "filesystem",
             "source_path": str(root),
             "selections": json.dumps([str(root)]),
@@ -195,12 +205,19 @@ def run(args, console) -> None:
         sources = db.execute("SELECT COUNT(*) FROM _raw_sources").fetchone()[0]
         chunks = db.execute("SELECT COUNT(*) FROM _raw_chunks").fetchone()[0]
         presets = Path(__file__).resolve().parent / "stock" / "presets"
+        if wiki:
+            from flex.modules.wiki.schema import install_views
+            presets = Path(__file__).resolve().parents[1] / "wiki" / "stock" / "presets"
+            install_views(db)
         register(
             db, name, description, cell_type="filesystem",
             presets_dirs=[presets], lifecycle=lifecycle,
             watch_path=None if lifecycle == "static" else str(root),
             watch_pattern="**/*" if lifecycle == "watch" else None,
         )
+        if wiki:
+            from flex.manage.install_presets import retire
+            retire(db, ("bridges", "genealogy", "health"), "not for a wiki")
         if minimal_presets:
             db.execute("DELETE FROM _presets WHERE name <> 'orient'")
             db.commit()
@@ -214,6 +231,7 @@ def run(args, console) -> None:
     db.close()
 
     console.print(
+        f"  flex-wiki           [green]{sources} pages, {chunks} sections[/green]" if wiki else
         f"  filesystem          [green]{sources} files, {chunks} chunks[/green]"
     )
     console.print(
@@ -221,4 +239,4 @@ def run(args, console) -> None:
     )
     if obsidian:
         console.print("  Obsidian            [green]enabled for Markdown files[/green]")
-    configure_runtime(name)
+    configure_runtime(name, args, console, ("flex", "flex:wiki") if wiki else ("flex",))

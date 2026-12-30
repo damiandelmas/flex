@@ -39,6 +39,16 @@ def _fmt_age(seconds: int | None) -> str:
     return f"{seconds // 86400}d"
 
 
+def not_followed() -> list[str]:
+    """What the worker says about each folder it could not watch, and what that means for a person."""
+    status = Path(os.environ.get("FLEX_HOME", Path.home() / ".flex")) / "lifecycle-status.json"
+    try:
+        entries = json.loads(status.read_text()).get("not_followed") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return list(dict.fromkeys(entry["message"] for entry in entries if isinstance(entry, dict) and entry.get("message")))
+
+
 def refresh_problem(cell: dict, state: dict | None = None) -> dict | None:
     """Return a problem record for a refreshable cell, or None when healthy."""
     state = state or classify_refresh_state(cell)
@@ -49,19 +59,19 @@ def refresh_problem(cell: dict, state: dict | None = None) -> dict | None:
     if raw_status.startswith("error"):
         severity = "error"
         reason = raw_status
-        next_step = f"python -m flex.refresh --cells {cell['name']}"
+        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
     elif status == "stale-running":
         severity = "error"
         reason = "running marker exceeded stale window"
-        next_step = f"python -m flex.refresh --cells {cell['name']}"
+        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
     elif status == "never-run":
         severity = "warning"
         reason = "registered refresh has never completed"
-        next_step = f"python -m flex.refresh --cells {cell['name']}"
+        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
     elif status == "overdue":
         severity = "warning"
         reason = "last refresh is older than interval"
-        next_step = f"python -m flex.refresh --cells {cell['name']}"
+        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
     else:
         return None
 
@@ -235,7 +245,7 @@ def watch_problem(cell: dict, worker: dict | None = None, state: dict | None = N
         return record(
             "watch-stale-running",
             "watch refresh running marker exceeded stale window",
-            f"python -m flex.refresh --cells {name}",
+            f"{sys.executable} -m flex.refresh --databases {name}",
         )
     if worker.get("known") and worker.get("active") is False:
         return record(
@@ -248,7 +258,7 @@ def watch_problem(cell: dict, worker: dict | None = None, state: dict | None = N
         return record(
             "watch-refresh-error",
             raw_status,
-            f"python -m flex.refresh --cells {name}",
+            f"{sys.executable} -m flex.refresh --databases {name}",
         )
     return None
 
@@ -342,6 +352,14 @@ def claude_watch_state(cell_name: str = 'claude_code', *, cell_path=None) -> dic
     result = dict(_UNKNOWN_WATCH_STATE)
     result.update(data)
     result["known"] = True
+    # Only the legacy daemon_loop writes this snapshot. One that has not been
+    # rewritten for a while describes a loop that is no longer running, not
+    # the watcher now; reporting it as current would show an old failure.
+    written = data.get("updated_at")
+    if written and time.time() - float(written) > 600:
+        result.update(healthy=False, last_error=(
+            "watcher telemetry stale: last written "
+            + time.strftime("%Y-%m-%d %H:%M", time.localtime(float(written)))))
     return result
 
 
@@ -415,12 +433,9 @@ def watcher_summary(
         }
 
     # Never reconciled is NOT healthy — it is unproven. `age` is None here, and the
-    # staleness check below is guarded on `age is not None`, so a watcher that has
-    # never completed a single reconciliation fell straight through to "ok". That is
-    # not a hypothetical: a live worker reported {healthy: true, last_reconcile_ts:
-    # null} for three days while every corpus cell went stale behind a blocked tick.
-    # The backstop that would have named it was itself reporting green, because a
-    # degraded input (None) produced a valid-looking output (not-stale).
+    # staleness check below is guarded on `age is not None`, so without this a watcher
+    # that has never completed a single reconciliation falls straight through to "ok"
+    # while every database behind a blocked tick goes stale.
     if last_reconcile is None:
         return {
             "status": "degraded",
@@ -489,3 +504,45 @@ def watch_summary(
         "worker": worker_state,
         "problem_cells": [problem["cell"] for problem in problems],
     }
+
+
+def module_problems(root: Path | None = None) -> list[dict]:
+    """Installed module copies that are not the code their source now holds.
+
+    ``flex module install`` copies a folder and notes its repository and commit in
+    .flex-module.json, so a later change at the source is not run until it is
+    installed again. A linked module is always its source and is passed over.
+    """
+    from flex.modules.specs import user_modules_root
+
+    def git(folder: Path, *args: str) -> str | None:
+        try:
+            done = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    problems = []
+    for note in sorted((root or user_modules_root()).glob("*/.flex-module.json")):
+        if note.parent.is_symlink():
+            continue
+        try:
+            meta = json.loads(note.read_text(encoding="utf-8"))
+            source, head = Path(meta["source_path"]), meta.get("git_head")
+        except (OSError, ValueError, KeyError, TypeError):
+            problems.append({"module": note.parent.name, "reason": "its record of where it came from cannot be read"})
+            continue
+        reason = None
+        if not source.is_dir():
+            reason = f"its source is gone: {source}"
+        elif head:
+            behind = git(source, "rev-list", "--count", f"{head}..HEAD", "--", ".")
+            if behind is None:
+                reason = f"commit {head[:12]}, which it was copied from, is not found in {source}"
+            elif behind != "0":
+                reason = f"{behind} commit{'' if behind == '1' else 's'} behind {source}"
+            elif git(source, "status", "--porcelain", "--", "."):
+                reason = f"uncommitted changes in {source}"
+        if reason:
+            problems.append({"module": note.parent.name, "reason": reason})
+    return problems

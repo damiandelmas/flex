@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS _vector_generations (
     generation  INTEGER NOT NULL DEFAULT 0,
     updated_at  INTEGER NOT NULL DEFAULT (strftime('%s','now'))
 );
+-- The rows still waiting for a vector, which every search by meaning counts.
+CREATE INDEX IF NOT EXISTS idx_raw_chunks_null_embedding ON _raw_chunks(timestamp) WHERE embedding IS NULL AND content IS NOT NULL;
 """
 
 _SOURCE_SCHEMA = """\
@@ -265,9 +267,9 @@ def ensure_metadata_surface(db: sqlite3.Connection) -> None:
     canonical = _object_type(db, "_metadata")
     legacy = _object_type(db, "_meta")
     if canonical is not None and not _has_metadata_shape(db, "_metadata"):
-        raise ValueError("_metadata exists but is not key/value cell metadata")
+        raise ValueError("_metadata exists but is not key/value database metadata")
     if legacy is not None and not _has_metadata_shape(db, "_meta"):
-        raise ValueError("_meta exists but is not legacy key/value cell metadata")
+        raise ValueError("_meta exists but is not legacy key/value database metadata")
     if canonical == "table" and legacy == "view":
         triggers = {
             str(row[0]) for row in db.execute(
@@ -432,9 +434,9 @@ def validate_cell_core(db: sqlite3.Connection) -> None:
     }
     missing = sorted(required - present)
     if missing:
-        raise ValueError("Flex cell core is missing: " + ", ".join(missing))
+        raise ValueError("Flex database core is missing: " + ", ".join(missing))
     if _object_type(db, "_metadata") != "table" or _object_type(db, "_meta") != "view":
-        raise ValueError("Flex cell metadata authority is not canonical")
+        raise ValueError("Flex database metadata authority is not canonical")
 
 
 def validate_retrieval(

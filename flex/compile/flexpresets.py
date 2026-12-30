@@ -1,8 +1,8 @@
 """`.flexpresets.json` file-read + cascade + `_presets` INSERT — the COMPILE half of
-Phase B (issue 260704: cell-shipped presets that survive regen).
+cell-shipped presets that survive regen.
 
-Ownership seam: the SCHEMA + VALIDATION are interface-owned
-(`flex.retrieve.flexpresets.validate_flexpresets`); this module owns only the
+The SCHEMA + VALIDATION are in
+`flex.retrieve.flexpresets.validate_flexpresets`; this module does only the
 file-read/cascade discovery (same shape as `chunk_config.nearest_flexchunk`), the
 `_presets.source` provenance stamping, and the INSERT — called from the docpac build
 path AFTER stock install, so a cell preset with a fresh (non-stock) name always lands

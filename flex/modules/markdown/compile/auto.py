@@ -63,7 +63,7 @@ def compile_path(path, name=None, flavor=None) -> dict:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Compile a markdown-family path into a cell")
+    ap = argparse.ArgumentParser(description="Compile a markdown-family path into a database")
     ap.add_argument('path')
     ap.add_argument('name', nargs='?')
     ap.add_argument('--flavor', choices=['markdown', 'obsidian', 'docpac'])

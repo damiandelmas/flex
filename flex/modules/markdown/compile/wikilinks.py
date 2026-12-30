@@ -37,7 +37,7 @@ def extract_raw_wikilinks(body: str) -> list[str]:
     """
     # Strip fenced + inline code BEFORE matching so code never produces phantom
     # wikilinks — bash test syntax `[[ -z "$x" ]]` / `[[ -f f ]]` in a code block is
-    # not a wikilink. (BUG: on a code-heavy vault this fabricated 240 ghost links.)
+    # not a wikilink.
     from flex.modules.markdown.compile.tags import strip_code_blocks
     seen = set()
     for match in WIKILINK_RE.finditer(strip_code_blocks(body)):
@@ -47,7 +47,7 @@ def extract_raw_wikilinks(body: str) -> list[str]:
     return list(seen)
 
 
-# ─── Resolution (114b) ───────────────────────────────────────────────────────
+# ─── Resolution ───────────────────────────────────────────────────────
 
 def _normalize(s: str) -> str:
     """NFKD + casefold for resolution comparisons."""

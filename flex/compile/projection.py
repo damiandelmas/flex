@@ -133,7 +133,7 @@ def _validate_spec(spec: ProjectionSpec) -> None:
         )
     for name, alias in spec.attachments:
         if not name.strip():
-            raise ProjectionError("attachment cell name must not be blank")
+            raise ProjectionError("attachment database name must not be blank")
         if _ALIAS_RE.fullmatch(alias) is None or alias.casefold() in {"main", "temp"}:
             raise ProjectionError(f"invalid attachment alias: {alias!r}")
     aliases = [alias.casefold() for _, alias in spec.attachments]
@@ -150,7 +150,7 @@ def _refuse_registered_path(candidate: Path) -> None:
             continue
         if registered == resolved:
             raise ProjectionError(
-                f"candidate path is already registered as live cell {cell.get('name')!r}"
+                f"candidate path is already registered as live database {cell.get('name')!r}"
             )
 
 

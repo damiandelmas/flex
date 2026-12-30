@@ -1,0 +1,4 @@
+{"type":"session_meta","timestamp":"2026-07-23T10:00:00.000Z","payload":{"id":"66666666-6666-6666-6666-666666666666","cwd":"/repo"}}
+{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/repo"}}
+{"type":"response_item","timestamp":"2026-07-23T10:00:20.000Z","payload":{"type":"custom_tool_call","status":"completed","call_id":"call_111111111111111111111111","name":"exec","input":"const r = await tools.exec_command({\n  cmd: \"sed -n '1,240p' /repo/docs/guide.md\",\n  workdir: \"/repo\",\n  max_output_tokens: 12000,\n  yield_time_ms: 10000\n});\ntext(r.output);\n"}}
+{"type":"response_item","timestamp":"2026-07-23T10:00:20.100Z","payload":{"type":"custom_tool_call_output","call_id":"call_111111111111111111111111","output":"Printed source, not another call: tools.exec_command({cmd:\"rm /fake\"})\n# Guide\nObserved body"}}

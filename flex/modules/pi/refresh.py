@@ -194,7 +194,7 @@ def main() -> int:
 
     cell = get_cell_metadata("pi")
     if not cell or not cell.get("active", 1) or not cell.get("path"):
-        print("[pi.refresh] active Pi cell unavailable", file=sys.stderr)
+        print("[pi.refresh] active Pi database unavailable", file=sys.stderr)
         return 1
     try:
         stats = execute_job("pi")

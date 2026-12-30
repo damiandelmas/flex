@@ -105,8 +105,7 @@ MAX_BATCH = 256
 # Window size. The model's own declared input limit is 8,192 tokens
 # (nomic-embed-text-v1.5: sentence_bert_config.json max_seq_length 8192,
 # tokenizer_config.json model_max_length 8192, config.json n_positions 8192;
-# max_trained_positions is 2048). The old MAX_LENGTH of 512 was this module's
-# own mechanism, not the model's contract. A text longer than one window is
+# max_trained_positions is 2048). A text longer than one window is
 # tiled into several windows; none of it is dropped. The window is a declared,
 # adjustable value: FLEX_EMBED_WINDOW_TOKENS, default the model's trained
 # length, never above the declared limit. (One 8,192-token window measured
@@ -194,8 +193,6 @@ class ONNXEmbedder:
             # 0 for all physical cores. Measured ~1.4x on real long chunks
             # (4->12 threads; flat beyond ~12 — long sequences cap it). GPU is
             # NOT faster on real data; sequence length is the wall, not matmul.
-            # See context changelogs 260220 (thread throttle) and 260331 (GPU
-            # benchmark correction).
             opts.intra_op_num_threads = int(os.environ.get("FLEX_ONNX_THREADS", "4"))
             opts.inter_op_num_threads = 1
             # Disable thread spin-wait to prevent idle CPU burn in daemon mode
@@ -295,6 +292,7 @@ class ONNXEmbedder:
         return_windows: bool = False,
         window_tokens: Optional[int] = None,
         between_batches=None,
+        window_range=None,
     ):
         """
         Encode sentences to embeddings with adaptive batching.
@@ -321,6 +319,10 @@ class ONNXEmbedder:
             return_windows: Also return every window's vector, as
                     ``(pooled, windows)`` where ``windows[i]`` has shape
                     ``(k_i, matryoshka_dim)``.
+            window_range: ``(start, count)``, for one text: embed only those of
+                    its windows and return ``(vectors, weights, total)``. All of
+                    them, pooled by ``pool_windows``, are the text's own vector,
+                    so a very long text can be embedded over several calls.
 
         Returns:
             numpy array of shape (n_sentences, matryoshka_dim), or with
@@ -342,6 +344,13 @@ class ONNXEmbedder:
             for window in self.split_windows(sentence, prefix, window_tokens):
                 all_windows.append(window)
                 owner.append(index)
+        if window_range is not None:
+            if n != 1:
+                raise ValueError("window_range takes one text")
+            every, (start, count) = len(all_windows), window_range
+            all_windows = all_windows[start:start + count]
+            if not all_windows:
+                raise ValueError(f"no window at {start}: the text has {every}")
         lengths = [len(w) for w in all_windows]
 
         # Sort by length: short windows first, long windows last
@@ -377,6 +386,9 @@ class ONNXEmbedder:
                 norms = np.where(norms < 1e-9, 1.0, norms)
                 result = result / norms
 
+        if window_range is not None:
+            return result, lengths, every
+
         groups = [[] for _ in range(n)]
         for row, text_index in enumerate(owner):
             groups[text_index].append(row)
@@ -388,14 +400,17 @@ class ONNXEmbedder:
             if len(rows) == 1:
                 pooled[text_index] = vectors[0]
                 continue
-            weights = np.array([lengths[r] for r in rows], dtype=np.float32)
-            mean = (vectors * weights[:, None]).sum(axis=0) / weights.sum()
-            if normalize:
-                mean = mean / max(float(np.linalg.norm(mean)), 1e-9)
-            pooled[text_index] = mean
+            pooled[text_index] = pool_windows(vectors, [lengths[r] for r in rows], normalize)
 
         return (pooled, windows) if return_windows else pooled
 
+
+
+def pool_windows(vectors: np.ndarray, weights: list, normalize: bool = True) -> np.ndarray:
+    """A text's vector: the token-weighted mean of its windows' vectors."""
+    weights = np.array(weights, dtype=np.float32)
+    mean = (vectors * weights[:, None]).sum(axis=0) / weights.sum()
+    return mean / max(float(np.linalg.norm(mean)), 1e-9) if normalize else mean
 
 
 # Singleton

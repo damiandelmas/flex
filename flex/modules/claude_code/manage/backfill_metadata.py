@@ -127,7 +127,7 @@ def main():
 
     cell_path = resolve_cell('claude_code')
     if not cell_path:
-        print("[backfill] FATAL: claude_code cell not found", file=sys.stderr)
+        print("[backfill] FATAL: claude_code database not found", file=sys.stderr)
         sys.exit(1)
 
     conn = sqlite3.connect(str(cell_path), timeout=30.0)

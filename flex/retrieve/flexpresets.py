@@ -1,8 +1,8 @@
-"""`.flexpresets.json` — cell-shipped presets that survive regen (issue 260704).
+"""`.flexpresets.json` — cell-shipped presets that survive regen.
 
-Contract owner: flex-engine:interface. This module owns the SCHEMA + VALIDATION for a
+This module holds the SCHEMA + VALIDATION for a
 cell's `.flexpresets.json`; the file-read/cascade + `_presets` INSERT live in the compile
-build path (compile owns that primitive). A build path calls `validate_flexpresets(...)`,
+build path. A build path calls `validate_flexpresets(...)`,
 then inserts the returned `.valid` rows alongside stock presets.
 
 Why survive regen: regen rebuilds `_presets` from module stock, wiping anything custom.

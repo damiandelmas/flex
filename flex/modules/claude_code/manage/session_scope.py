@@ -19,7 +19,7 @@ def first_cwd_from_lines(lines: Iterable[str]) -> str | None:
             entry = json.loads(line)
         except (json.JSONDecodeError, TypeError):
             continue
-        cwd = entry.get("cwd")
+        cwd = entry.get("cwd") if isinstance(entry, dict) else None
         if isinstance(cwd, str) and cwd.strip():
             return os.path.normpath(os.path.expanduser(cwd.strip()))
     return None
@@ -90,3 +90,22 @@ def backfill_primary_cwds(
         )
         updated += result.rowcount
     return updated
+
+
+def cwds_from_calls(conn: sqlite3.Connection) -> int:
+    """Give a session with no folder the one its first call ran in.
+
+    For sessions whose file is gone. A call records the folder it ran in, and
+    the first ran where the session began.
+    """
+    found = []
+    for (session_id,) in conn.execute(
+            "SELECT source_id FROM _raw_sources WHERE primary_cwd IS NULL OR primary_cwd = ''").fetchall():
+        row = conn.execute(
+            "SELECT o.cwd FROM _edges_source s CROSS JOIN _edges_tool_ops o ON o.chunk_id = s.chunk_id "
+            "WHERE s.source_id = ? AND o.cwd <> '' ORDER BY s.position LIMIT 1", (session_id,)).fetchone()
+        if row:
+            found.append((row[0], session_id))
+    conn.executemany("UPDATE _raw_sources SET primary_cwd = ? WHERE source_id = ? "
+                     "AND (primary_cwd IS NULL OR primary_cwd = '')", found)
+    return len(found)

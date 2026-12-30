@@ -1,9 +1,1 @@
-"""Retrieve: query execution. Matrix multiply, named presets, direct SQL.
-
-Direct Python usage:
-    from flex.retrieve.execute import open_cell_for_query, execute
-
-    db = open_cell_for_query('my_cell')
-    rows = execute(db, "SELECT v.id FROM vec_ops('similar:query') v LIMIT 10")
-    db.close()
-"""
+"""What flexSQL's launcher compiles a search with, and the saved queries a database keeps."""

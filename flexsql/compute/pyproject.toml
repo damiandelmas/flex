@@ -1,0 +1,11 @@
+[project]
+name = "flexsql-compute"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy==2.5.2",
+    "networkx>=3.0,<4",
+    "ripser>=0.7,<0.8",
+    "scikit-learn>=1.5,<2",
+    "scipy>=1.11,<2",
+]

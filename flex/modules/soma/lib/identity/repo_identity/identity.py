@@ -45,7 +45,11 @@ class RepoIdentity:
 
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = Path(db_path) if db_path else self.DEFAULT_DB
+        # Made at the first question and not here: importing flex must leave nothing on a computer.
+        self._ready = False
 
+    def _prepare(self):
+        self._ready = True
         # Migrate from old locations if needed
         if not self.db_path.exists():
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,6 +63,8 @@ class RepoIdentity:
         self._init_schema()
 
     def _get_conn(self) -> sqlite3.Connection:
+        if not self._ready:
+            self._prepare()
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")  # Crash safety

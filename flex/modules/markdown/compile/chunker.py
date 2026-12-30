@@ -215,7 +215,7 @@ def chunk_markdown(body: str, note_title: str) -> list[ChunkEntry]:
     chunks = []
     # size to the deepest heading, not a fixed 6 — a heading >H6 else IndexErrors
     # on heading_slots[depth-1] and drops the whole file (deep-heading content
-    # loss). This is the embed-prep chunker (the 6th/last site of the class).
+    # loss).
     n_slots = max(6, max((d for _, _, _, d in sections if d > 0), default=0))
     heading_slots = [None] * n_slots  # H1..deepest
     position = 0

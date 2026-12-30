@@ -158,7 +158,7 @@ def validate_coding_agent_cell(
 
     # A vector tag is a promise that semantic retrieval covers the cell. Fresh
     # NULL rows are otherwise invisible to vec_ops while exact FTS still finds
-    # them—the precise split-brain failure that hid known Codex evidence.
+    # them: a split between the two that hides evidence.
     if "_raw_chunks" in existing:
         try:
             tagged = conn.execute(

@@ -10,7 +10,7 @@ Primitives:
     url_identity     - stable URL identifiers (fetch history, drift detection)
 """
 
-# Import submodules for `from soma.identity import file_identity` pattern
+# Import submodules for `from flex.modules.soma.lib.identity import file_identity` pattern
 from . import file_identity
 from . import content_identity
 from . import repo_identity

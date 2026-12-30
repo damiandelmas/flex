@@ -1,0 +1,6 @@
+interface:
+  display_name: "Wiki"
+  short_description: "Ask an indexed folder of Markdown"
+  default_prompt: "Use $flex:wiki to find what is written about something, where it sits and what links to it."
+policy:
+  allow_implicit_invocation: true

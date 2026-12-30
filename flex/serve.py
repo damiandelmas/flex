@@ -4,49 +4,23 @@ Flex MCP server entrypoint — transport + lifecycle orchestration.
 Composes the query interface (mcp_server.py) with transport (stdio/HTTP)
 and optional background lifecycle (daemon drain).
 
-The query interface lives in mcp_server.py — pure read-only SQL execution.
-This file handles everything around it: startup, warmup, transports.
+The query interface lives in mcp_server.py, which hands every query to flexSQL.
+This file handles everything around it: startup and transports.
 
 Usage:
     python -m flex.serve                          # stdio (Claude Code)
     python -m flex.serve --http --port 7134       # streamable HTTP
-    python -m flex.serve --no-embed               # skip VectorCache warmup
-    python -m flex.serve --cell claude_code       # specific cells only
+    python -m flex.serve --no-embed               # load no embedding model
+    python -m flex.serve --database claude_code   # these databases only
 """
 
 import asyncio
 import base64
 import json
-import os
+import re
 import signal
 import sys
-import threading
 from functools import partial
-
-
-def _start_daemon_thread(target, *args, name: str):
-    """Run process-local background work without delaying process exit.
-
-    ``asyncio.to_thread`` uses non-daemon executor threads. A long vector-cache
-    warmup can therefore keep Python alive after Uvicorn has shut down, until
-    systemd kills the otherwise-finished service. Warmup state is expendable
-    process-local cache state, so a daemon thread is the correct lifecycle.
-    """
-    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
-    thread.start()
-    return thread
-
-
-def _physical_warm_names(names: list[str]) -> list[str]:
-    """Return only physical cells eligible for eager cache warmup.
-
-    Query-local targets resolve their member state lazily from the submitted
-    query. They remain authorized and addressable, but are not themselves
-    physical cache owners.
-    """
-    from flex.registry import query_target_opener
-
-    return [name for name in names if query_target_opener(name) is None]
 
 
 # ============================================================
@@ -56,12 +30,10 @@ def _physical_warm_names(names: list[str]) -> list[str]:
 async def _run_stdio(active_names: list[str] | None = None, no_embed: bool = False):
     """Run the server over stdio transport."""
     from mcp.server.stdio import stdio_server
-    from flex.mcp_server import get_server, warm_cells
+    from flex.mcp_server import get_server
 
     server = get_server()
     async with stdio_server() as (read_stream, write_stream):
-        if active_names and not no_embed:
-            _start_daemon_thread(warm_cells, active_names, name="flex-vector-warmup")
         await server.run(
             read_stream, write_stream, server.create_initialization_options()
         )
@@ -70,6 +42,37 @@ async def _run_stdio(active_names: list[str] | None = None, no_embed: bool = Fal
 # ============================================================
 # HTTP Transport (streamable HTTP for Claude Code, claude.ai, Cursor)
 # ============================================================
+
+class OnlyThisMachine:
+    """Refuses a request that a web page made, or that came by a public name.
+
+    A browser sends any page's request to this address and only keeps the page from reading the reply,
+    so a page could otherwise change a database. A browser names the page in Origin; an agent sends none.
+    A tunnel's requests also come from this machine, and are known by the public name in Host.
+    """
+
+    NAMES = {"127.0.0.1", "localhost", "[::1]"}
+    OPEN = ("/health", "/internal/embed")     # they say nothing of what a database holds
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = dict(scope["headers"])
+            host = re.sub(r":\d+$", "", headers.get(b"host", b"").decode("latin-1").lower())
+            if b"origin" in headers or host not in self.NAMES:
+                from starlette.responses import JSONResponse
+                await JSONResponse({"error": "only a program on this machine may ask, at its local address"}, status_code=403)(scope, receive, send)
+                return
+            from flex import tool_key
+            if not scope["path"].startswith(self.OPEN) and not tool_key.shown(headers.get(b"authorization")):
+                from starlette.responses import JSONResponse
+                await JSONResponse({"error": f"this flex asks for its key: send Authorization: Bearer with what {tool_key.path()} holds"},
+                                   status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
 
 def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_embed: bool = False):
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -82,8 +85,8 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
     import uvicorn
 
     from flex.mcp_server import (
-        get_server, discover_cells, get_warmup_state, warm_cells,
-        _known_cells, _execute_cell_query, _QUERY_SEMAPHORE,
+        get_server, discover_cells, get_warmup_state,
+        _known_cells, _QUERY_SEMAPHORE,
         _declared_limit, DEFAULT_CELL, _execute_with_notices,
     )
 
@@ -141,7 +144,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             or watcher.get("status") == "degraded"
         ) else "ok"
         try:
-            from flex.engine import embedder_state
+            from flex.embedder import embedder_state
             model = embedder_state()
         except Exception:
             model = {"resident": [], "last_used": {}}
@@ -157,11 +160,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         })
 
     async def local_query(request: Request) -> JSONResponse:
-        """Trusted loopback query endpoint used by the local CLI.
-
-        Keep the result as the query kernel's JSON string.  MCP response
-        windows are a transport concern and must not make the CLI rerun SQL.
-        """
+        """Loopback query address: the tool's own function, without its response windows."""
         client = request.client
         if client is not None and client.host not in {
             "127.0.0.1", "::1", "localhost", "testclient",
@@ -182,16 +181,16 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         if not isinstance(payload, dict):
             return JSONResponse({"error": "JSON object required"}, status_code=400)
 
-        cell = payload.get("cell", DEFAULT_CELL)
+        cell = payload.get("database") or payload.get("cell") or DEFAULT_CELL
         query = payload.get("query")
         params = payload.get("params") or None
         runtime_environ = payload.get("runtime_environ") or {}
         allowed_runtime_keys = {
-            "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+            "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
             "FLEX_RUNTIME_SESSION_ID", "FLEX_RUNTIME_PROVIDER",
         }
         if not isinstance(cell, str) or not cell or len(cell) > 256:
-            return JSONResponse({"error": "invalid cell"}, status_code=400)
+            return JSONResponse({"error": "invalid database"}, status_code=400)
         if not isinstance(query, str) or not query:
             return JSONResponse({"error": "invalid query"}, status_code=400)
         if max_query_bytes is not None and len(query.encode("utf-8")) > max_query_bytes:
@@ -262,7 +261,12 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             if window_tokens is not None:
                 from flex.limits import validate_window_tokens
                 window_tokens = validate_window_tokens(window_tokens)
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            window_range = payload.get("window_range")
+            if window_range is not None:
+                window_range = (int(window_range[0]), int(window_range[1]))
+                if window_range[0] < 0 or window_range[1] < 1 or len(texts) != 1 or mode != "document":
+                    raise ValueError("window_range takes one document")
+        except (KeyError, TypeError, ValueError, IndexError, json.JSONDecodeError):
             return JSONResponse({"error": "invalid embedding request"}, status_code=400)
         if (
             mode not in {"query", "document"}
@@ -281,13 +285,15 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
 
         def _encode():
             import numpy as np
-            from flex.engine import _query_embedder_for
+            from flex.embedder import _query_embedder_for
 
             query_fn, document_fn = _query_embedder_for(model, dim)
             # The window is the cell's declaration, carried by the request.
             window_kw = {"window_tokens": window_tokens} if window_tokens else {}
             if mode == "query":
                 return query_fn(texts, batch_size=query_batch), None
+            if window_range is not None:
+                return document_fn(texts, batch_size=doc_slice, window_range=window_range, **window_kw)
             # Each slice is its own call, so the inference lock is released
             # between slices and queries are not stuck behind a whole drain.
             # Shortest-first keeps padding tight; rows are restored to request order.
@@ -316,9 +322,19 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             return result, windows
 
         try:
-            vectors, windows = await asyncio.get_running_loop().run_in_executor(None, _encode)
+            answer = await asyncio.get_running_loop().run_in_executor(None, _encode)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
+        if window_range is not None:
+            vectors, weights, total = answer
+            return JSONResponse({
+                "dtype": "float32",
+                "shape": list(vectors.shape),
+                "data": base64.b64encode(vectors.astype("float32", copy=False).tobytes()).decode("ascii"),
+                "weights": [int(w) for w in weights],
+                "total_windows": int(total),
+            })
+        vectors, windows = answer
         vectors = vectors.astype("float32", copy=False)
         response = {
             "dtype": "float32",
@@ -340,26 +356,13 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
 
     @asynccontextmanager
     async def lifespan(app):
-        task = None
-        model_reaper = None
-        warm_thread = None
         if executor_threads:
             from concurrent.futures import ThreadPoolExecutor
             asyncio.get_running_loop().set_default_executor(
                 ThreadPoolExecutor(max_workers=executor_threads,
                                    thread_name_prefix="flex-query"))
-        if active_names and not no_embed:
-            warm_thread = _start_daemon_thread(
-                warm_cells, active_names, name="flex-vector-warmup"
-            )
-        try:
-            from flex.ext import start_background
-            task = asyncio.create_task(start_background())
-        except (ImportError, Exception):
-            pass
-
         async def _reap_idle_models():
-            from flex.engine import release_idle_embedders
+            from flex.embedder import release_idle_embedders
             while True:
                 await asyncio.sleep(30)
                 release_idle_embedders()
@@ -367,11 +370,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
         model_reaper = asyncio.create_task(_reap_idle_models())
         async with session_manager.run():
             yield
-        for t in (task, model_reaper):
-            if t:
-                t.cancel()
-
-    from starlette.middleware.cors import CORSMiddleware
+        model_reaper.cancel()
 
     app = Starlette(
         debug=False,
@@ -384,8 +383,7 @@ def run_http_server(port: int = 7134, active_names: list[str] | None = None, no_
             Mount("/mcp", app=handle_mcp),
         ],
     )
-    # Block cross-origin requests (prevents browser-based localhost attacks)
-    app.add_middleware(CORSMiddleware, allow_origins=[])
+    app.add_middleware(OnlyThisMachine)
 
     print(f"[flex-mcp] streamable-http on port {port}", file=sys.stderr)
 
@@ -427,12 +425,10 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Flex MCP server")
-    parser.add_argument("--cell", action="append", default=[],
-                        help="Cell names to load (repeatable)")
+    parser.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", action="append", default=[],
+                        help="Database names to load (repeatable)")
     parser.add_argument("--no-embed", action="store_true",
-                        help="Skip loading embeddings/VectorCache")
-    parser.add_argument("--prewarm", action="store_true",
-                        help="Prewarm all active cell VectorCaches at startup")
+                        help="Load no embedding model")
     parser.add_argument("--http", action="store_true",
                         help="Run as streamable HTTP server")
     parser.add_argument("--port", type=int, default=7134,
@@ -444,26 +440,18 @@ def main():
     # Discover cells: --cell flags override, otherwise scan filesystem
     if args.cell:
         cell_names = args.cell
-        active_names = args.cell  # explicit --cell = activate everything requested
+        active_names = args.cell
         restrict_to_cells = True
     else:
         from flex.mcp_server import discover_cells
-        from flex.registry import discover_prewarm_cells
         cell_names = discover_cells()
-        active_names = discover_prewarm_cells()
+        active_names = []
         restrict_to_cells = False
-        print(f"[flex-mcp] Discovered {len(cell_names)} cells: {cell_names}", file=sys.stderr)
-
-    # An unrestricted server may expose dozens of cells. Warming every matrix
-    # eagerly defeats the LRU budget because allocator/RSS pressure survives
-    # individual evictions. Keep broad servers lazy; explicit --cell servers
-    # remain warm by default, and --prewarm is the opt-in for bulk warming.
-    requested_warm_names = cell_names if args.prewarm else active_names
-    warm_names = _physical_warm_names(requested_warm_names)
+        print(f"[flex-mcp] Discovered {len(cell_names)} databases: {cell_names}", file=sys.stderr)
 
     init(
         cell_names,
-        active_names=warm_names,
+        active_names=active_names,
         no_embed=args.no_embed,
         warm=False,
         restrict_to_cells=restrict_to_cells,
@@ -472,9 +460,9 @@ def main():
     print(f"[flex-mcp] Ready", file=sys.stderr)
 
     if args.http:
-        run_http_server(args.port, active_names=warm_names, no_embed=args.no_embed)
+        run_http_server(args.port, active_names=active_names, no_embed=args.no_embed)
     else:
-        asyncio.run(_run_stdio(active_names=warm_names, no_embed=args.no_embed))
+        asyncio.run(_run_stdio(active_names=active_names, no_embed=args.no_embed))
 
 
 if __name__ == "__main__":

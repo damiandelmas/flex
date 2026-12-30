@@ -6,7 +6,7 @@ Stable identifiers for URLs with fetch history and drift detection.
 Integrates with content-store for deduplicated content storage.
 
 Usage:
-    from soma.identity import url_identity
+    from flex.modules.soma.lib.identity.url_identity import URLIdentity
 
     ui = URLIdentity()
     url_id = ui.assign("https://example.com/page?utm_source=x")

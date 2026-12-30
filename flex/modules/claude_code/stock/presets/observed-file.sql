@@ -45,6 +45,7 @@ direct_observations AS (
             SELECT 1 FROM _edges_soft_ops so WHERE so.chunk_id = o.chunk_id
         )
       )
+      AND EXISTS (SELECT 1 FROM _coding_agent_source_visibility vis WHERE vis.source_id = o.session_id AND vis.visible = 1)
 ),
 soft_observations AS (
     SELECT

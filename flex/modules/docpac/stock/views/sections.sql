@@ -1,5 +1,5 @@
 -- @name: sections
--- @description: Chunk-level surface for doc-pac cells. Document sections with graph intelligence.
+-- @description: Chunk-level surface for doc-pac databases. Document sections with graph intelligence.
 
 DROP VIEW IF EXISTS sections;
 CREATE VIEW sections AS

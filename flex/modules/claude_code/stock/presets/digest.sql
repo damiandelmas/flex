@@ -12,6 +12,7 @@ WHERE timestamp > strftime('%s', 'now', '-' || :days || ' days');
 SELECT project, COUNT(DISTINCT session_id) as sessions
 FROM sessions s
 WHERE s.started_at > datetime('now', '-' || :days || ' days', 'localtime')
+  AND s.message_count >= 5
 GROUP BY project
 ORDER BY sessions DESC LIMIT 10;
 

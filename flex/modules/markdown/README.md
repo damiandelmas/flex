@@ -1,32 +1,13 @@
-# Flex Markdown / Obsidian Module
+# Markdown and Obsidian
 
-This module indexes a folder of Markdown files as a Flex cell. If the folder
-contains `.obsidian/`, the cell type is recorded as `obsidian`; otherwise it is
-recorded as `markdown`. Both paths use the same compile pipeline and query
-surface.
-
-## Setup
-
-For an Obsidian vault:
-
-```bash
-flex init --module obsidian --vault /path/to/vault --name my_vault
-```
-
-For a plain Markdown folder:
+`flex compile` makes a database of a folder of Markdown files, once. If the folder holds `.obsidian/`, the database's type is `obsidian`; otherwise it is `markdown`.
 
 ```bash
 flex compile /path/to/notes --name my_notes
+flex search --database my_notes "@orient"
 ```
 
-After setup, orient the cell:
-
-```bash
-flex search --cell my_vault "@orient"
-```
-
-The init path also registers the cell with `lifecycle='watch'` and the vault
-root as `watch_path`, so the worker can keep the cell current.
+To follow a folder as it changes, with code and text beside the Markdown, use `flex init --module filesystem --path /path/to/folder`, with `--obsidian` for a vault. That database has views of its own; its `@orient` lists them.
 
 ## What Gets Indexed
 
@@ -44,17 +25,11 @@ forms are cleaned only for embedding input.
 
 ## Query Surface
 
-Start with:
-
-```bash
-flex search --cell my_vault "@orient"
-```
-
 Primary views:
 
 - `notes`: one row per file with folder, tags, aliases, link counts, and graph columns.
 - `sections`: one row per chunk with content, heading metadata, offsets, folder, and tags.
-- `chunks` and `sources`: generic Flex views generated from the cell schema.
+- `chunks` and `sources`: generic Flex views generated from the database schema.
 
 Useful presets:
 
@@ -62,28 +37,15 @@ Useful presets:
 - `@orphans`: notes with no incoming or outgoing wikilinks.
 - `@ghost-notes`: unresolved wikilink targets.
 - `@communities`: note groups from graph enrichment when available.
-- `@orient`: Markdown/Obsidian cell guide with mounted instructions, views,
-  presets, counts, and sample sections.
+- `@orient`: the views, presets, counts and sample sections.
 
 Example:
 
 ```sql
 SELECT v.score, s.note_title, s.section_title, s.content
-FROM vec_ops('similar:project planning',
+FROM vec_ops('similar:project planning pool:10',
              'SELECT id FROM sections WHERE tags LIKE ''%project%''') v
 JOIN sections s ON v.id = s.id
 ORDER BY v.score DESC
 LIMIT 10;
 ```
-
-## Local Notes
-
-You can add local instruction notes without editing the package:
-
-```text
-~/.flex/instructions/markdown.md
-~/.flex/instructions/obsidian.md
-```
-
-Those files are local notes about the vault; `@orient` does not list them.
-This module's packaged instructions are installed with the cell.

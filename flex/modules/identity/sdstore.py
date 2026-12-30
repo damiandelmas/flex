@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import uuid
 from pathlib import Path
 
 
@@ -81,6 +82,11 @@ class SdStore:
             self.walk(root)
         for p in paths:
             u = self.cache[self._root_of(p)].get(p)
+            if not u and os.path.lexists(p):
+                # sd-store never lists some folders, such as `target`. What a
+                # database reads is not its choice: the path gives the identity,
+                # which holds until the file is moved.
+                u = str(uuid.uuid5(uuid.NAMESPACE_URL, f"file://{p}"))
             if u:
                 out[p] = u
         return out

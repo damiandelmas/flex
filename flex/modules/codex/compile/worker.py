@@ -13,7 +13,7 @@ and `run_enrichment`.
 Wire format observations (codex CLI 0.125+):
 
 1. Source = directory of per-session JSONL files (`rollout-*.jsonl`),
-   architecturally similar to claude_code (NOT a single SQLite like goose).
+   architecturally similar to claude_code.
    First line of every file is a `session_meta` event with `id`, `cwd`,
    `git`, `model_provider`, `base_instructions`.
 
@@ -88,8 +88,8 @@ class CodexSessionCollision(RuntimeError):
     Codex writes continuation rollouts (``…-<session>_<thread>.jsonl``) that
     carry the parent's session ID. Indexing one would merge or replace the
     parent's history, so the rollout is refused. Callers skip that one path:
-    raised out of a sync loop, it failed the whole job on every retry and
-    starved the cell's semantic turn.
+    raised out of a sync loop, it would fail the whole job on every retry and
+    starve the cell's semantic turn.
     """
 
 
@@ -612,77 +612,75 @@ def _sync_session_jsonl(
         turn_contexts[_current_turn] = remembered_turn
 
     try:
-        if read_offset:
-            # The receipt is a byte offset at a known newline boundary. Decode
-            # only the stable appended prefix; an unterminated writer tail is
-            # deliberately left for the next tick rather than guessed at.
-            with jsonl_path.open("rb") as binary:
-                binary.seek(read_offset)
-                payload = binary.read(-1 if read_limit is None else max(0, read_limit - read_offset))
-            raw_lines = payload.decode("utf-8", errors="replace").splitlines()
-            fh = None
-        else:
-            fh = jsonl_path.open("r", encoding="utf-8", errors="replace")
-            raw_lines = fh
+        # Both ends are newline boundaries fixed before the first byte is read:
+        # what is read is what the receipt says. A line still being written is
+        # left for the next read. Records are divided at the newline alone; the
+        # other line separators may stand inside a record's text.
+        if read_limit is None:
+            read_limit = _stable_jsonl_end(jsonl_path, read_offset)
+        with jsonl_path.open("rb") as binary:
+            binary.seek(read_offset)
+            payload = binary.read(max(0, read_limit - read_offset))
+        raw_lines = [part.decode("utf-8", errors="replace") for part in payload.split(b"\n")]
+        if not raw_lines[-1]:
+            raw_lines.pop()
     except OSError:
         return 0
 
-    try:
-        for raw in raw_lines:
-            if deadline is not None and time.time() >= deadline:
-                raise TimeoutError("codex append admission deadline reached")
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                d = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            lines.append(d)
-            line_texts.append(raw)
+    for raw in raw_lines:
+        if deadline is not None and time.time() >= deadline:
+            raise TimeoutError("codex append admission deadline reached")
+        raw = raw.strip()
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            d = None
+        # Every physical line keeps its number, one that cannot be read too:
+        # the receipt counts them all, and a chunk's id is its line.
+        lines.append(d if isinstance(d, dict) else {})
+        line_texts.append(raw)
+        if not isinstance(d, dict):
+            continue
 
-            t = d.get("type", "")
-            p = d.get("payload") or {}
-            if not isinstance(p, dict):
-                continue
+        t = d.get("type", "")
+        p = d.get("payload") or {}
+        if not isinstance(p, dict):
+            continue
 
-            if t == "session_meta":
-                # Forked sessions inline a SECOND session_meta carrying the
-                # parent's identity (codex preserves lineage by embedding the
-                # ancestor's setup). We must only honor the first — overwriting
-                # corrupts session_id and clobbers forked_from_id.
-                if session_id is not None:
-                    continue
-                session_id = p.get("id")
-                cwd = p.get("cwd")
-                # JSONL session_meta.git is often null — prefer state_5.threads
-                git = p.get("git")
-                if isinstance(git, dict):
-                    git_branch = git.get("branch") or git.get("branch_name")
-                forked_from_id = p.get("forked_from_id") or None
-                ts_iso = p.get("timestamp") or d.get("timestamp")
-                start_ts = _iso_to_epoch(ts_iso)
-            elif t == "turn_context":
-                tid = p.get("turn_id")
-                if tid:
-                    turn_contexts[tid] = p
-                    _current_turn = tid
-            elif t in ("response_item", "compacted"):
-                # Lines belong to the most recent turn_context (sticky)
-                if _current_turn:
-                    line_to_turn[line_number_base + len(lines)] = _current_turn
-            elif t == "event_msg":
-                ev = p.get("type")
-                cid = p.get("call_id")
-                if not cid:
-                    continue
-                if ev == "patch_apply_end":
-                    patch_ends[cid] = p
-                elif ev == "exec_command_end":
-                    exec_ends[cid] = p
-    finally:
-        if fh is not None:
-            fh.close()
+        if t == "session_meta":
+            # Forked sessions inline a SECOND session_meta carrying the
+            # parent's identity (codex preserves lineage by embedding the
+            # ancestor's setup). We must only honor the first — overwriting
+            # corrupts session_id and clobbers forked_from_id.
+            if session_id is not None:
+                continue
+            session_id = p.get("id")
+            cwd = p.get("cwd")
+            # JSONL session_meta.git is often null — prefer state_5.threads
+            git = p.get("git")
+            if isinstance(git, dict):
+                git_branch = git.get("branch") or git.get("branch_name")
+            forked_from_id = p.get("forked_from_id") or None
+            ts_iso = p.get("timestamp") or d.get("timestamp")
+            start_ts = _iso_to_epoch(ts_iso)
+        elif t == "turn_context":
+            tid = p.get("turn_id")
+            if tid:
+                turn_contexts[tid] = p
+                _current_turn = tid
+        elif t in ("response_item", "compacted"):
+            # Lines belong to the most recent turn_context (sticky)
+            if _current_turn:
+                line_to_turn[line_number_base + len(lines)] = _current_turn
+        elif t == "event_msg":
+            ev = p.get("type")
+            cid = p.get("call_id")
+            if not cid:
+                continue
+            if ev == "patch_apply_end":
+                patch_ends[cid] = p
+            elif ev == "exec_command_end":
+                exec_ends[cid] = p
 
     if not session_id:
         return 0
@@ -707,16 +705,15 @@ def _sync_session_jsonl(
         (f"codex:{session_id}", meta.get("model"), cwd, session_id),
     )
 
-    # Resume: skip line indices already ingested
-    last_num = conn.execute(
-        """
-        SELECT COALESCE(MAX(tm.chunk_number), 0)
-        FROM _types_message tm
-        JOIN _edges_source es ON tm.chunk_id = es.chunk_id
-        WHERE es.source_id = ?
-        """,
-        (session_id,),
-    ).fetchone()[0]
+    # A whole read of a session already here stores the lines it lacks, wherever
+    # they stand, and passes over those it has.
+    held: set[int] = set()
+    if read_offset == 0:
+        held = {row[0] for row in conn.execute(
+            "SELECT tm.chunk_number FROM _edges_source es "
+            "JOIN _types_message tm ON tm.chunk_id = es.chunk_id WHERE es.source_id = ? "
+            "UNION SELECT record_number FROM _raw_records WHERE source_id = ?",
+            (session_id, session_id))}
 
     inserted = 0
     new_chunks: list[dict] = []
@@ -757,7 +754,22 @@ def _sync_session_jsonl(
     for chunk_number, d in enumerate(lines, start=1 + line_number_base):
         if deadline is not None and time.time() >= deadline:
             raise TimeoutError("codex append admission deadline reached")
-        if read_offset == 0 and chunk_number <= last_num:
+        if chunk_number in held:
+            # Its result may be among the lines still missing.
+            kept = d.get("payload")
+            if isinstance(kept, dict) and kept.get("call_id") and d.get("type") == "response_item":
+                call_id, kind = kept["call_id"], kept.get("type") or ""
+                if kind in ("function_call", "custom_tool_call", "tool_search_call"):
+                    raw_name = kept.get("name") or ("tool_search" if kind == "tool_search_call" else "unknown")
+                    call_to_chunk[call_id] = f"{session_id}_{chunk_number}"
+                    call_to_tool[call_id] = _map_tool_name(raw_name)
+                    call_to_raw[call_id] = raw_name
+                    persisted_calls[call_id] = {
+                        "chunk_id": call_to_chunk[call_id], "tool": call_to_tool[call_id],
+                        "raw_name": raw_name, "target": None,
+                    }
+                elif kind.endswith("_output"):
+                    persisted_calls.pop(call_id, None)
             continue
 
         t = d.get("type", "")
@@ -905,7 +917,7 @@ def _sync_session_jsonl(
             if line_tc:
                 codex_turn_items.append((chunk_id, line_tc))
 
-            # success defaults to True; bug #1 backfill happens after the loop
+            # success defaults to True; the backfill happens after the loop
             tool_ops_items.append((chunk_id, canonical, tfile, effective_cwd, git_branch, True))
 
             # Raw codex tool name lives in _raw_content.content_type so
@@ -1126,9 +1138,7 @@ def _sync_session_jsonl(
     # the source wrote them, so nothing the rollout said is lost at load.
     _chunked = {c["chunk_number"] for c in new_chunks}
     for number, (record, text) in enumerate(zip(lines, line_texts), start=1 + line_number_base):
-        if read_offset == 0 and number <= last_num:
-            continue
-        if number in _chunked:
+        if number in held or number in _chunked or not text:
             continue
         payload = record.get("payload") if isinstance(record, dict) else None
         try:
@@ -1136,7 +1146,7 @@ def _sync_session_jsonl(
                 "INSERT OR IGNORE INTO _raw_records "
                 "(source_id, record_number, record_type, payload_type, content) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (session_id, number, record.get("type") if isinstance(record, dict) else None,
+                (session_id, number, record.get("type") or "_unparsed",
                  payload.get("type") if isinstance(payload, dict) else None, text),
             )
         except Exception as e:
@@ -1151,7 +1161,7 @@ def _sync_session_jsonl(
             (session_id,),
         )
 
-    # ── Bug #1: backfill success from event_msg/exec_command_end.exit_code ─
+    # ── Backfill success from event_msg/exec_command_end.exit_code ─
     # codex sets success=None on the event but exit_code is reliable.
     for cid, idx in call_to_tool_op_idx.items():
         ev = exec_ends.get(cid)
@@ -1259,7 +1269,7 @@ def _sync_session_jsonl(
             print(f"[codex] file body ingest error: {e}", file=sys.stderr)
             record_ingest_debt(conn, session_id, "codex.file_body", parent_id, e)
 
-    # ── Bug #3: delegation edges from state_5.thread_spawn_edges ──────────
+    # ── Delegation edges from state_5.thread_spawn_edges ──────────
     # Use codex args.agent_type ('explorer', 'worker', 'default') as agent_type
     # rather than generic 'spawn_agent'; matches CC convention where agent_type
     # is the named subagent role.
@@ -1301,7 +1311,7 @@ def _sync_session_jsonl(
                 msg_preview = spawn_args.get("message") or ""
                 codex_spawn_items.append((parent_chunk, agent_type_val, fork_ctx_int, msg_preview))
 
-    # ── Bug #4: fork lineage from session_meta.forked_from_id ─────────────
+    # ── Fork lineage from session_meta.forked_from_id ─────────────
     if forked_from_id and forked_from_id != session_id:
         try:
             ensure_source_exists(conn, forked_from_id)
@@ -1442,7 +1452,7 @@ def _sync_session_jsonl(
             print(f"[codex] observation upsert error for {chunk_id}: {e}", file=sys.stderr)
 
     # An empty session keeps its source row: it records that the rollout
-    # existed and what it carried (README: stubs explain provenance).
+    # existed and what it carried.
 
     if parser_state is not None:
         state.update({
@@ -1931,9 +1941,8 @@ def backfill_exec_command_wrappers(
 
             # Identical calls within one wrapper do not need duplicate edges.
             commands = list(dict.fromkeys(commands))
-            # A short-lived pre-release implementation rewrote these outer
-            # provider events to Bash. Repair that fidelity laundering while
-            # preserving the raw `exec` identity as the direct event.
+            # An outer `exec` event stored as Bash is restored: the raw `exec`
+            # identity is the direct event.
             conn.execute(
                 "UPDATE _edges_tool_ops SET tool_name='exec' "
                 "WHERE chunk_id=? AND tool_name='Bash'",
@@ -1998,6 +2007,8 @@ def _rollout_generation(stat: os.stat_result, path: Path) -> str:
     """Stable local identity used to reject a replaced rollout at one path."""
     # Linux device numbers change when the same WSL filesystem is mounted
     # again. Path-scoped inode identity still detects atomic replacements.
+    if not hasattr(os, "statvfs"):      # Windows, whose volume numbers keep
+        return f"dev:{stat.st_dev}:{stat.st_ino}"
     return f"fs:{os.statvfs(path).f_fsid}:{stat.st_ino}"
 
 
@@ -2267,6 +2278,7 @@ def sync_rollout_path(
             append_state = None
         if (
             append_state is not None
+            and append_state.get("session_id")      # none yet: its first line was unfinished
             and _same_rollout_generation(prior[4], generation)
             and prior[5] == append_state.get("session_id")
             and 0 <= append_offset <= stat.st_size
@@ -2338,13 +2350,15 @@ def sync_rollout_path(
                 )
             _clear_codex_session(conn, str(prior[5]))
         append_state = {}
+        # The end is fixed before the read. Measured after it, lines written
+        # meanwhile would be marked as read and never stored.
+        committed_offset = _stable_jsonl_end(rollout_path, 0)
         added = _sync_session_jsonl(
             rollout_path, conn, _load_thread_meta(state_path),
             _load_spawn_edges(state_path), _load_session_memories(state_path),
             _load_job_items(state_path), source_meta=source_meta,
-            parser_state=append_state,
+            read_limit=committed_offset, parser_state=append_state,
         )
-        committed_offset = _stable_jsonl_end(rollout_path, 0)
         committed_lines = _count_jsonl_lines(rollout_path, 0, committed_offset)
 
     try:
@@ -2420,71 +2434,6 @@ _CODEX_COLLISION_PREFIX = "codex_collision:"
 _CODEX_SCAN_LOCK = threading.Lock()
 
 
-def drain_codex_paths(invalidations, *, deadline: float | None = None) -> dict:
-    """Publish watcher-selected Codex rollouts in the public worker fallback.
-
-    A general provider path drainer, when present, is used for every cell type.
-    Without one, Codex needs this narrow
-    provider-owned adapter rather than sending Codex events to the Filesystem
-    handler (which correctly ignores non-Filesystem cells).
-    """
-    from flex.registry import list_cells
-    from flex.modules.codex.sources import resolve_sources
-
-    grouped: dict[str, list] = {}
-    for invalidation in invalidations:
-        grouped.setdefault(str(invalidation.cell_name), []).append(invalidation)
-    cells = {
-        str(cell["name"]): cell for cell in list_cells()
-        if cell.get("cell_type") == "codex"
-        and cell.get("lifecycle") == "watch"
-        and cell.get("active", 1)
-    }
-    stats = {"indexed": 0, "skipped": 0, "failed": 0, "deferred": []}
-    with _CODEX_SCAN_LOCK:
-        for name, events in grouped.items():
-            if deadline is not None and time.time() >= deadline:
-                stats["deferred"].extend(events)
-                continue
-            cell = cells.get(name)
-            if cell is None:
-                stats["skipped"] += len(events)
-                continue
-            conn = sqlite3.connect(cell["path"], timeout=30)
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA busy_timeout=30000")
-                ensure_codex_tables(conn)
-                sources = [source for source in resolve_sources(conn) if source.usable]
-                for event in events:
-                    if deadline is not None and time.time() >= deadline:
-                        stats["deferred"].append(event)
-                        continue
-                    path = Path(event.source_path).resolve()
-                    source = next(
-                        (item for item in sources if path.is_relative_to(item.sessions_dir.resolve())),
-                        None,
-                    )
-                    if source is None or not path.match("rollout-*.jsonl"):
-                        stats["skipped"] += 1
-                        continue
-                    source_meta = {
-                        "source_kind": source.source_kind,
-                        "codex_home": str(source.codex_home),
-                        "sessions_dir": str(source.sessions_dir),
-                        "state_db": str(source.state_db),
-                        "rollout_path": str(path),
-                    }
-                    stats["indexed"] += sync_rollout_path(
-                        conn, path, state_db=source.state_db,
-                        source_meta=source_meta, deadline=deadline,
-                        allow_reconcile=True, ensure_schema=False,
-                    )
-            finally:
-                conn.close()
-    return stats
-
-
 def scan_codex_cells(
     deadline: float | None = None,
     *,
@@ -2534,8 +2483,8 @@ def _scan_codex_cells(
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
         # Schema repair is reconciliation work. Re-running CREATE/PRAGMA/COMMIT
-        # in every active append tick was a fixed multi-second cost on a large
-        # cell even when no rollout had changed.
+        # in every active append tick is a fixed cost on a large cell even when no
+        # rollout has changed.
         if discover:
             ensure_codex_tables(conn)
         # Historical wrapper repair is reconciliation/enrichment work, never
@@ -2550,9 +2499,9 @@ def _scan_codex_cells(
 
         # Every durable receipt is the skip set. A rollout is work only when
         # its (size, mtime_ns) moved or its committed cursor lags the file
-        # (an unindexed tail). Bounding this read by recency made every older
-        # receipted rollout look "new" to discovery and kept the pass from
-        # ever converging.
+        # (an unindexed tail). Bounding this read by recency would make every older
+        # receipted rollout look "new" to discovery and keep the pass from
+        # converging.
         known_rows = conn.execute(
             """SELECT source_path,size_bytes,mtime_ns,committed_offset,
                       source_generation,session_id,parser_state
@@ -2654,8 +2603,8 @@ def _scan_codex_cells(
                     break
                 source = source_by_path[resolved]
                 try:
-                    # Schema was ensured once above; per-rollout repair cost
-                    # ~0.2 s of state_5 reads and UPDATEs on a large cell.
+                    # Schema was ensured once above; per-rollout repair costs
+                    # state_5 reads and UPDATEs.
                     changed += sync_rollout_path(
                         conn, Path(resolved), state_db=source.state_db,
                         deadline=deadline,
@@ -2759,7 +2708,7 @@ def transpile(
 ) -> dict:
     """Read codex sessions directory and write CC-canonical rows. Idempotent.
 
-    Signature matches the install/refresh call sites used by goose:
+    Signature matches the install/refresh call sites:
         (source_path, conn, progress_cb) → stats dict
     """
     if not source_path.exists():
@@ -2801,13 +2750,14 @@ def transpile(
             # and future appends to this rollout are invisible.
             before = jsonl.stat()
             parser_state: dict = {}
+            committed_offset = _stable_jsonl_end(jsonl, 0)     # fixed before the read
             added = _sync_session_jsonl(
                 jsonl, conn, thread_meta, spawn_edges,
                 session_memories, job_items, source_meta=source_meta,
                 parser_state=parser_state,
+                read_limit=committed_offset,
             )
             after = jsonl.stat()
-            committed_offset = _stable_jsonl_end(jsonl, 0)
             if (
                 (before.st_size, before.st_mtime_ns)
                 == (after.st_size, after.st_mtime_ns)

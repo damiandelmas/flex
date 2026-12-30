@@ -28,6 +28,10 @@ PUBLIC_PRESET_GROUPS = {
 LEGACY_STOCK_SHA256 = {
     "orient": {
         "839536bc5b67ec71b7a39ec43bd41eae848b3cb838c64bf21877cf178eeeea17",
+        # an earlier revision
+        "3d0ecfa2f05eac7b643e65e6c8c3b44546e603207bc1a002cac0efbf518dad15",
+        # the revision before orient named transcript and tool_uses
+        "f9a8d26ab2222d8207efa7d8d33deeeb4f6cea3a45bc1b46c314c50635f2bb53",
     },
 }
 
@@ -95,6 +99,24 @@ def _retired(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in conn.execute("SELECT name FROM _presets_retired")}
 
 
+def retire(conn: sqlite3.Connection, names, reason: str) -> None:
+    """Take stock presets out of one database, and keep seeding from putting them back."""
+    _retired(conn)
+    for name in names:
+        conn.execute("DELETE FROM _presets WHERE name=?", (name,))
+        conn.execute("INSERT OR IGNORE INTO _presets_retired(name,reason) VALUES (?,?)", (name, reason))
+    conn.commit()
+
+
+def _preset_type(conn: sqlite3.Connection, cell_type: str | None) -> str | None:
+    """A wiki is a filesystem database with queries of its own."""
+    from flex.modules.wiki.schema import is_wiki
+    try:
+        return "flex-wiki" if cell_type == "filesystem" and is_wiki(conn) else cell_type
+    except sqlite3.OperationalError:
+        return cell_type
+
+
 def _runs_here(conn: sqlite3.Connection, parsed: dict) -> bool:
     """Whether every query of a preset compiles against this database.
 
@@ -137,6 +159,7 @@ def ensure_cell_presets(
         "sql TEXT, source TEXT)"
     )
     before = conn.total_changes
+    cell_type = _preset_type(conn, cell_type)
     variants = _packaged_variants(cell_type)
     retired = _retired(conn)
     for name, sql in _expected_presets(cell_type).items():
@@ -169,6 +192,38 @@ def ensure_cell_presets(
     return changed
 
 
+def install_native_presets(conn: sqlite3.Connection, directory: Path, cell_type: str = "claude_code") -> list[str]:
+    """Install the saved queries that only a database of Claude Code's own records can answer, over the shared ones.
+
+    A query is replaced while it is as flex installed it: the shared default, or what this function wrote before, by
+    its fingerprint in _meta. One that a person has changed, or has retired, stays as it is."""
+    import json
+    from flex.core import get_meta, set_meta
+    from flex.retrieve.presets import parse_preset
+    conn.execute("CREATE TABLE IF NOT EXISTS _presets (name TEXT PRIMARY KEY, description TEXT, params TEXT DEFAULT '', sql TEXT, source TEXT)")
+    wrote = json.loads(get_meta(conn, "native_presets") or "{}")
+    ours, retired, installed = _packaged_variants(cell_type), _retired(conn), []
+    for path in sorted(directory.glob("*.sql")):
+        text = path.read_text(encoding="utf-8")
+        parsed = parse_preset(text, path.stem)
+        name, mark = parsed["name"], hashlib.sha256(text.encode("utf-8")).hexdigest()
+        row = conn.execute("SELECT sql FROM _presets WHERE name = ?", (name,)).fetchone()
+        if name in retired or (row and row[0] == text):
+            continue
+        held = hashlib.sha256((row[0] or "").encode("utf-8")).hexdigest() if row else None
+        if row and row[0] not in ours.get(name, ()) and held != wrote.get(name) and held not in LEGACY_STOCK_SHA256.get(name, ()):
+            continue
+        conn.execute("INSERT INTO _presets(name, description, params, sql) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET "
+                     "description = excluded.description, params = excluded.params, sql = excluded.sql",
+                     (name, parsed.get("description", ""), parsed.get("params", ""), text))
+        wrote[name] = mark
+        installed.append(name)
+    if installed:
+        set_meta(conn, "native_presets", json.dumps(wrote, sort_keys=True))
+        conn.commit()
+    return installed
+
+
 def install_cell(cell_name: str, preset_dirs: list[Path] = None):
     """Seed missing SQL programs into one registered cell."""
     db_path = resolve_cell(cell_name)
@@ -176,14 +231,14 @@ def install_cell(cell_name: str, preset_dirs: list[Path] = None):
         print(f"  {cell_name}: SKIP (not found)")
         return
 
-    if preset_dirs is None:
+    detect = preset_dirs is None
+    if detect:
         # Detect cell_type from registry
         cell_type = None
         for cell in list_cells():
             if cell['name'] == cell_name:
                 cell_type = cell.get('cell_type')
                 break
-        preset_dirs = _preset_dirs_for(cell_type)
 
     try:
         conn = sqlite3.connect(str(db_path), timeout=30)
@@ -196,6 +251,8 @@ def install_cell(cell_name: str, preset_dirs: list[Path] = None):
             "sql TEXT, source TEXT)"
         )
         retired = _retired(conn)
+        if detect:
+            preset_dirs = _preset_dirs_for(_preset_type(conn, cell_type))
         for directory in preset_dirs:
             for path in sorted(Path(directory).glob("*.sql")):
                 text = path.read_text(encoding="utf-8")
@@ -220,7 +277,7 @@ def install_all():
     print("Checking database query catalogs...")
     cells = list_cells()
     if not cells:
-        print("  No cells registered. Run 'flex init' first.")
+        print("  No databases registered. Run 'flex init' first.")
         return
     for cell in cells:
         install_cell(cell['name'])

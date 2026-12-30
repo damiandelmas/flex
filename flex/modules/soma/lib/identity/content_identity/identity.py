@@ -105,7 +105,7 @@ class ContentIdentity:
 
     def store(self, content: Union[str, bytes], mime_type: str = None) -> str:
         """
-        Store content, return hash.
+        Store content where the setting keep_copies is on; return its hash either way.
 
         Idempotent: storing same content returns same hash.
         Content is gzip-compressed before storage.
@@ -123,6 +123,9 @@ class ContentIdentity:
             content_bytes = content
 
         content_hash = self._compute_hash(content_bytes)
+        from flex import settings
+        if not settings.get("keep_copies"):
+            return content_hash
         object_path = self._object_path(content_hash)
 
         # Check if already stored

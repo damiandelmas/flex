@@ -1,5 +1,5 @@
 -- @name: orient
--- @description: Cell orientation: shape, schema, every hub and community (hub_limit=N / community_limit=N return the top N), and a random sample of 3 chunks.
+-- @description: Database orientation: shape, schema, every hub and community (hub_limit=N / community_limit=N return the top N), and a random sample of 3 chunks.
 -- @params: hub_limit (default: -1), community_limit (default: -1)
 -- @multi: true
 
@@ -17,18 +17,15 @@ SELECT 'sources', COUNT(*) FROM _raw_sources;
 
 -- @query: query_surface
 -- Everything composable: views (primary), retrieval operations, edge tables for explicit JOIN.
--- Retrieval rows are derived from what this connection registered: the Flex
--- engine (no sqlite-vec loaded) offers vec_ops/keyword; a connection with sqlite-vec and sqlite-ai loaded offers llm_embed_generate and vec_distance_*.
+-- vec_ops() and keyword() are flexSQL's; the functions under them are listed when the connection has them.
 SELECT 'view' as kind, m.name as name, GROUP_CONCAT(p.name, ', ') as columns, '' as note
 FROM sqlite_master m, pragma_table_info(m.name) p
 WHERE m.type = 'view'
 GROUP BY m.name
 UNION ALL
-SELECT 'table_function', 'vec_ops(''_raw_chunks'', ...)', 'id, score', 'Semantic retrieval — use after FROM/JOIN'
-WHERE NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
+SELECT 'table_function', 'vec_ops(''similar:text pool:10'', ''pre_filter_sql'')', 'id, score', 'Semantic retrieval — use after FROM/JOIN. Optional 2nd arg returns the ids to search (SELECT id FROM ...)'
 UNION ALL
-SELECT 'table_function', 'keyword(''term'', ''pre_filter_sql'')', 'id, rank, snippet', 'FTS5 keyword search — use after FROM/JOIN. Optional 2nd arg scopes BM25 ranking (SELECT id FROM ...)'
-WHERE NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
+SELECT 'table_function', 'keyword(''term'', ''pre_filter_sql'')', 'id, score, bm25, snippet', 'FTS5 keyword search — use after FROM/JOIN. Optional 2nd arg scopes BM25 ranking (SELECT id FROM ...)'
 UNION ALL
 SELECT 'function', 'llm_embed_generate',
        'text -> float32[' || COALESCE((SELECT length(embedding) / 4 FROM _raw_chunks WHERE embedding IS NOT NULL LIMIT 1), '?') || ']',
@@ -41,7 +38,7 @@ UNION ALL
 SELECT 'function', 'vec_distance_cosine / vec_distance_l2', 'distance',
        'Exact semantic scoring over _raw_chunks.embedding ('
        || COALESCE((SELECT length(embedding) / 4 FROM _raw_chunks WHERE embedding IS NOT NULL LIMIT 1), '?')
-       || ' float32; this cell serves at '
+       || ' float32; this database serves at '
        || COALESCE((SELECT value FROM _meta WHERE key = 'vec:serve_dim'),
                    (SELECT length(embedding) / 4 FROM _raw_chunks WHERE embedding IS NOT NULL LIMIT 1), '?')
        || ' with vec_slice). score = 1 - vec_distance_cosine(...).'

@@ -74,6 +74,59 @@ def _decode_vectors(raw_b64, shape, dim_expected=None):
     return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
 
 
+def _ask(payload: bytes, timeout: float | None) -> dict:
+    """One request to the owner; its answer, or a RuntimeError that says why not."""
+    request = urllib.request.Request(
+        _endpoint(),
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            decoded = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read()).get("error")
+        except Exception:
+            detail = None
+        raise RuntimeError(
+            f"semantic model service unavailable: {detail or exc.reason}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"semantic model service unavailable: {reason}") from exc
+    if not isinstance(decoded, dict) or decoded.get("dtype") != "float32":
+        raise RuntimeError("semantic model service returned an invalid response")
+    return decoded
+
+
+def encode_window_range(text: str, start: int, count: int, *, model: str, dim: int,
+                        window_tokens: int | None = None, timeout: float | None = None):
+    """Some of one text's windows: ``(vectors, weights, windows in the whole text)``.
+
+    The text is sent whole and cut by the owner, so the windows are the ones it
+    would make in one call. A text far too long for one call is embedded over
+    several, and nothing already done is lost when one is cut off.
+    """
+    if timeout is None:
+        base, each = _declared_timeout(), limits.declared("FLEX_EMBED_PER_WINDOW_TIMEOUT_S") or 0
+        timeout = None if base is None else base + each * count
+    body = {"model": model, "mode": "document", "dim": int(dim), "texts": [text], "window_range": [start, count]}
+    if window_tokens:
+        body["window_tokens"] = int(window_tokens)
+    decoded = _ask(json.dumps(body, ensure_ascii=False).encode("utf-8"), timeout)
+    try:
+        weights, total = [int(w) for w in decoded["weights"]], int(decoded["total_windows"])
+        vectors = _decode_vectors(decoded["data"], tuple(int(v) for v in decoded["shape"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("semantic model service returned invalid window vectors") from exc
+    if (vectors.shape != (len(weights), int(dim)) or not np.isfinite(vectors).all()
+            or len(weights) != min(count, total - start)):
+        raise RuntimeError("semantic model service returned invalid window vectors")
+    return vectors, weights, total
+
+
 def encode_via_service(
     texts: str | list[str],
     *,
@@ -144,28 +197,7 @@ def encode_via_service(
                     halves[0][1] + halves[1][1])
         return np.concatenate(halves, axis=0)
 
-    request = urllib.request.Request(
-        _endpoint(),
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            decoded = json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read()).get("error")
-        except Exception:
-            detail = None
-        raise RuntimeError(
-            f"semantic model service unavailable: {detail or exc.reason}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise RuntimeError(f"semantic model service unavailable: {reason}") from exc
-    if not isinstance(decoded, dict) or decoded.get("dtype") != "float32":
-        raise RuntimeError("semantic model service returned an invalid response")
+    decoded = _ask(payload, timeout)
     try:
         shape = tuple(int(value) for value in decoded["shape"])
         result = _decode_vectors(decoded["data"], shape)
@@ -207,7 +239,7 @@ def document_encoder(model: str | None, dim: int, *, timeout: float | None = Non
     """
     if not model:
         raise ValueError(
-            "document_encoder needs the cell's declared vec:model; "
+            "document_encoder needs the database's declared vec:model; "
             "it does not choose one"
         )
     model_name = model

@@ -4,6 +4,88 @@ Public changes to **flex** ([getflex.dev](https://getflex.dev)).
 
 ---
 
+## 0.60.0 — not yet released
+
+**This version breaks with earlier ones and starts fresh.** Setup stops an older flex, renames its folder to `~/.flex-before-<version>` and leaves everything in it as it was. Nothing is converted. Sessions that Claude Code still has are read again; what only the older folder has stays there.
+
+**Setting it up**
+
+- Paste `Set up flex for me: getflex.dev/setup` to your agent. It asks at most four questions, and nothing is read before a yes.
+- It runs on Windows natively, on Linux on ARM, and on older Linux systems such as Ubuntu 22.04 and Debian 12. Intel Macs are not supported in this version.
+- `flex setup` has a small step for each part of it, and each prints one JSON object. Setup leaves a flex that runs from its own code alone.
+
+**Search**
+
+- flexSQL answers every question, from the `flex` tool and from a terminal alike. The Python search is gone.
+- Qdrant finds the nearest rows for a search by meaning. Where it cannot run, SQLite does, and setup says so.
+- Databases are only read, apart from the Ledger. `flex settings set writable` changes that.
+- A result comes whole or is refused with its size. It is no longer split into pages.
+
+**Claude Code sessions**
+
+- Every line of a session is kept as it was written, and each message is shown once.
+- A long history is read and embedded newest first, on your computer or on your own Modal account.
+
+**Three families**
+
+- **flex-sessions**: Claude Code, which is supported, and Codex and Pi, which are experimental.
+- **flex-code** (experimental) takes a repository: `flex init --module flex-code --path /path/to/repo`. It knows what calls a function and what could break when it changes. Several repositories live in one database. Calls in Python, JavaScript and TypeScript are linked to their definitions where Node.js is installed; elsewhere they are matched by name, and the answer says so.
+- **flex-wiki** (experimental) takes a folder of Markdown: `flex init --module flex-wiki --path /path/to/folder`. It knows its pages, sections, links and front matter, and follows ordinary Markdown links as well as `[[wikilinks]]`.
+- `filesystem` and `obsidian` still work, and are no longer offered.
+
+**Changed names**
+
+- What was called a cell is called a database. The `flex` tool's parameter is `database`, and options are `--database`; the older names are still taken.
+- Settings are in the registry. `~/.flex/config.json` is no longer read.
+
+**Moved**
+
+- Reddit, arXiv, GitHub, Hacker News, Goose, DeepSeek and others are in [flex-labs](https://github.com/damiandelmas/flex-labs). Codex, Pi and folders stay here, experimental.
+
+---
+
+## 0.59.1 — December 11, 2026
+
+flexSQL's binaries need no GitHub account.
+
+- `flexsql/fetch-binaries.sh` downloads the SQLite shell and the extensions from this project's
+  `flexsql-bin-v1` release with `curl` (a logged-in `gh` is used when there is one), and the embedding
+  model from Hugging Face (`nomic-ai/nomic-embed-text-v1.5-GGUF`, Apache-2.0). Every file is checked against its
+  sha256 in `flexsql/PINS.txt`. The 0.59.0 note about downloading the model from this project's releases is
+  replaced by this.
+
+---
+
+## 0.59.0 — December 11, 2026
+
+Ledger notes are read by when the work happened, and flexSQL is part of the repository.
+
+**Ledger**
+
+- Each note carries the session of its target and the time of its message
+  (`target_source_id`, `target_time`), and a `ledger_notes` view reads them with
+  `cell_id`, `session_id`, `kind`, `message_time` and `written_at`. Asking for the last
+  week of work no longer means slicing ids or sorting by when a note was written.
+- Ledger schema version 8. The migration adds the two columns, recreates the views and
+  fixes a note whose write time was stored in milliseconds. `python -m
+  flex.modules.extension.ledger.targets` places notes written without their location.
+- A new note supplies its session and time in the same insert, by selecting them from the
+  target cell's message row. `@orient` now teaches that and the query above.
+
+**flexSQL**
+
+- flexSQL, a launcher over a pinned SQLite 3.53.4 with sqlite-vec, sqlite-ai, FTS5 and tracked
+  writes, is now in the repository (`flexsql/`). `flexsql/fetch-binaries.sh` downloads its
+  pinned binaries and the embedding model from this project's releases and verifies each
+  against `PINS.txt`. Linux x86_64 with AVX2 and FMA.
+- The `flex` MCP tool hands a query that uses none of the engine's own forms to the launcher
+  when it is present (read-only), so the tool and the `flexsql` command give the same answers,
+  including file reads. Without the launcher the engine answers as before.
+- Questions are embedded by sqlite-ai when the launcher's model is present, and by the
+  engine's own embedder otherwise.
+
+---
+
 ## 0.58.0 — December 8, 2026
 
 Similarity is scored by SQL on sqlite-vec over a serving store, and the engine

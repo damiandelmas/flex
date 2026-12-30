@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-Flex MCP Server — one tool, SQL endpoint.
+Flex MCP server: one tool, which hands each query to flexSQL.
 
-The AI writes SQL. Cells own their query contracts; Ledger additionally owns
-its annotation write contract.
-vec_ops registered as a function for semantic queries.
+It says which databases there are, checks that a call may reach the one it names,
+and passes the query on with its parameters, its scope and its caller. It holds
+no search: the launcher (flexsql/sqlite3) answers every query and decides what it may do; this passes it on.
 
 Usage:
     python -m flex.serve                               # stdio (Claude Code)
     python -m flex.serve --http --port 7134             # streamable HTTP
-    python -m flex.serve --cell claude_code --cell my_data # multi-cell
+    python -m flex.serve --database claude_code --database my_data # several
 """
 
 import asyncio
 import hashlib
 import json
 import os
+import shutil
+import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -28,44 +31,16 @@ from pathlib import Path
 from mcp.server.lowlevel import Server
 import mcp.types as types
 
-from flex import limits
+from flex import limits, portable
 from flex.core import get_meta, open_cell_readonly
-from flex.meta import attach_registered_cells
-from flex.mcp_core import execute_query as _execute_mcp_query
-from flex.retrieve.result_window import ResultWindowStore
-from flex.self import MaterializationContext
-from flex.runtime_context import (
-    environment_from_request_metadata,
-    resolve_runtime_seed,
-)
+from flex.runtime_context import environment_from_request_metadata
+from flex import registry as registry_module
+from flex.flexsql import LAUNCHER as _FLEXSQL_LAUNCHER, command as _flexsql_command
 from flex.registry import (
     resolve_cell as registry_resolve,
     discover_cells as registry_discover,
     get_cell_metadata as registry_cell_metadata,
-    query_target_opener as registry_query_target_opener,
 )
-
-# Engine facade — degrades gracefully when .whl engine not installed
-try:
-    from flex.engine import (
-        get_embedder as _engine_get_embedder,
-        warm_embedder,
-        execute_preset as _engine_execute_preset,
-        materialize as _engine_materialize,
-    )
-    HAS_ENGINE = True
-except ImportError:
-    HAS_ENGINE = False
-
-# Single source of truth for embed-off (same _meta.embed signal set_cell_embed
-# writes and @orient branches on). An embed-off cell has only NULL embeddings, so
-# warming a VectorCache would build a phantom empty matrix — skip it. Fails safe
-# to embed-on (never worse than today's unconditional warm) if the import breaks.
-try:
-    from flex.modules.docpac.compile.worker import cell_is_no_embed
-except Exception:
-    def cell_is_no_embed(conn):
-        return False
 
 # ============================================================
 # Configuration
@@ -96,10 +71,6 @@ def _declared_limit(name: str, cast=float):
 # ============================================================
 # Cell Management
 # ============================================================
-
-# Similarity is scored by SQL on sqlite-vec over the serving store (see
-# _serve_by_sql). This process holds no vector matrices, so there is no cache
-# state, budget, background refresh or warm-up.
 
 # Known cells (just names, for instructions). Populated at startup + lazily.
 _known_cells: set[str] = set()
@@ -150,20 +121,14 @@ def _skip_unavailable_cell(name: str, reason: str) -> None:
     _known_cells.discard(name)
     if name not in _unresolvable_logged:
         _unresolvable_logged.add(name)
-        print(f"[flex-mcp] Skipping cell '{name}': {reason}", file=sys.stderr)
+        print(f"[flex-mcp] Skipping database '{name}': {reason}", file=sys.stderr)
 
 
 def _db_path(name: str) -> Path:
     p = registry_resolve(name)
     if p is None:
-        raise FileNotFoundError(f"Cell '{name}' not found in registry")
+        raise FileNotFoundError(f"Database '{name}' not found in registry")
     return p
-
-
-def _db_mtime(name: str) -> float:
-    """Get mtime of cell db file. Returns 0 if missing."""
-    p = _db_path(name)
-    return p.stat().st_mtime if p.exists() else 0
 
 
 def _open_query_cell(path: Path) -> sqlite3.Connection:
@@ -171,29 +136,12 @@ def _open_query_cell(path: Path) -> sqlite3.Connection:
     return open_cell_readonly(path)
 
 
-def _serve_by_sql(name: str, db: sqlite3.Connection) -> bool:
-    """Register vec_ops on this connection, scored by SQL on sqlite-vec over the
-    serving store, or over the cell's own embeddings when the store does not hold
-    it. Nothing is loaded into memory."""
-    if not HAS_ENGINE:
-        return False
-    try:
-        from flex.retrieve import vec_sql
-        return vec_sql.register_for_cell(db)
-    except Exception as exc:
-        print(f"[flex-mcp]   {name}: semantic scoring unavailable ({exc})", file=sys.stderr)
-        return False
-
-
 @contextmanager
-def get_cell(name: str, warm_vec: bool = True):
-    """Open a fresh connection to a cell. Registers vec_ops UDF if cached.
+def get_cell(name: str):
+    """Open a fresh read-only connection to a cell, to describe it or to check it can be reached.
 
-    Yields None if cell doesn't exist on disk.
-    Fresh connection every call = always see latest data.
-    warm_vec=False is used by MCP schema generation so startup/list_tools can
-    inspect cell metadata without forcing VectorCache construction.
-    Usage: with get_cell('claude_code') as db: ...
+    Yields None when the cell is unknown, inactive, outside --cell or unusable.
+    Queries do not run on it: flexSQL answers them.
     """
     # If cells were explicitly selected, reject requests for other cells
     if _explicit_cells and name not in _explicit_cells:
@@ -251,16 +199,9 @@ def get_cell(name: str, warm_vec: bool = True):
             except Exception:
                 pass  # server may not be initialized yet during startup
 
-        if warm_vec and not _no_embed and not cell_is_no_embed(db):
-            # vec_ops scores by SQL on sqlite-vec; no matrix is loaded.
-            _serve_by_sql(name, db)
-
         yield db
     finally:
         db.close()
-
-
-_no_embed = False
 
 
 def init(
@@ -270,21 +211,16 @@ def init(
     warm: bool = True,
     restrict_to_cells: bool = False,
 ):
-    """Initialize the server: discover cells, optionally warm caches, set instructions.
+    """Initialize the server: discover cells, set instructions.
 
     Called by serve.py (the entrypoint) before transport starts.
     cell_names: default-discoverable cells (appear in tool enum/schema).
-    active_names: compatibility name for the subset whose VectorCaches should
-                  be pre-warmed. Query availability is read from Registry
+    active_names: compatibility name; nothing is pre-warmed. Query availability is read from Registry
                   ``active``; unlisted active cells remain addressable by name.
     restrict_to_cells: True only for explicit --cell startup selection; when
                        False, exact-name active unlisted cells can still query.
-    warm: when False, defer VectorCache warmup until after the MCP transport is
-          accepting initialization/list_tools requests.
+    warm: compatibility flag; there is nothing to warm.
     """
-    global _no_embed
-    _no_embed = no_embed
-
     if active_names is None:
         active_names = cell_names  # backward compat: activate everything
 
@@ -309,97 +245,12 @@ def init(
                           cells=[], errors=[], started_at=None, completed_at=time.time())
 
     server.instructions = build_instructions()
-    print(f"[flex-mcp] {len(_known_cells)} cells; similarity scored by SQL, nothing to warm", file=sys.stderr)
+    print(f"[flex-mcp] {len(_known_cells)} databases; similarity scored by SQL, nothing to warm", file=sys.stderr)
 
 
 def get_server() -> Server:
     """Return the MCP Server instance for transport wiring."""
     return server
-
-
-def warm_cells(cell_names: list[str]):
-    """Kept for callers of the old lifecycle hook: similarity holds no warm state."""
-    return None
-
-
-def execute_preset(
-    db: sqlite3.Connection,
-    query: str,
-    *,
-    materializer=None,
-    cell: str | None = None,
-    params: dict | None = None,
-) -> str:
-    """Execute a @preset query. Delegates to engine."""
-    if not HAS_ENGINE:
-        return json.dumps({"error": "Engine not installed. Presets unavailable.",
-                           "hint": "Install flex via: curl -sSL https://getflex.dev/install.sh | bash"})
-    return _engine_execute_preset(
-        db,
-        query,
-        materializer=materializer,
-        cell_name=cell,
-        params=params,
-    )
-
-
-def _execute_attaches(db: sqlite3.Connection, sql: str) -> tuple[str, str | None]:
-    """Compatibility wrapper for the Flex Meta read-composition primitive."""
-    return attach_registered_cells(
-        db,
-        sql,
-        explicit_cells=_explicit_cells,
-        available_cells=_known_cells,
-    )
-
-
-def execute_query(
-    db: sqlite3.Connection,
-    query: str,
-    *,
-    cell: str | None = None,
-    runtime_environ: dict[str, str] | None = None,
-    params: dict | None = None,
-) -> str:
-    """Execute read-only SQL or @preset on a cell. Returns JSON string."""
-    sql = query.strip()
-
-    materializer = None
-    preset_executor = execute_preset
-    if HAS_ENGINE:
-        query_environ = dict(os.environ)
-        query_environ.update(runtime_environ or {})
-        context = MaterializationContext(
-            primary_cell=cell,
-            explicit_cells=tuple(sorted(_explicit_cells)),
-            available_cells=tuple(sorted(_known_cells)),
-            environ=query_environ,
-        )
-
-        def materializer(conn, statement):
-            return _engine_materialize(conn, statement, context=context)
-
-        def preset_executor(conn, statement):
-            return execute_preset(
-                conn,
-                statement,
-                materializer=materializer,
-                cell=cell,
-                params=params,
-            )
-    else:
-        # Engine-less compatibility builds retain the Phase 1 Meta prelude.
-        sql, err = _execute_attaches(db, sql)
-        if err:
-            return json.dumps({"error": err})
-
-    return _execute_mcp_query(
-        db,
-        sql,
-        preset_executor=preset_executor,
-        materializer=materializer,
-        parameters=params,
-    )
 
 
 # ============================================================
@@ -409,12 +260,12 @@ def execute_query(
 def build_instructions() -> str:
     """Build server instructions — identity only.
 
-    Query docs moved to the query parameter description to avoid
-    the 2KB server-instructions cap (v2.1.84).
+    Query docs are in the query parameter description, to stay under
+    the 2KB server-instructions cap.
     """
     return (
         "Flex indexes the user's conversations and knowledge bases. "
-        "Each cell is a self-describing SQLite database with chunks, embeddings, "
+        "Each is a self-describing SQLite database with chunks, embeddings, "
         "and graph intelligence. Use when the user asks to 'flex' or search their "
         "conversations, memories, changes, documentation, or knowledge."
     )
@@ -423,17 +274,19 @@ def build_instructions() -> str:
 def _build_query_description() -> str:
     """Build the query parameter description for the public MCP surface."""
     parts = [
-        "Read-only query for one Flex knowledge cell. Always pass both cell and query. Use SQL, an @preset, or SQL with keyword()/vec_ops(); plain English alone is not a query.",
+        "A query on one Flex knowledge database, answered by flexSQL. Always pass both database and query. Use SQL, an @preset, or SQL with keyword()/vec_ops(); plain English alone is not a query.",
+        _what_it_may_change(),
+        "To read other databases beside this one, begin with ATTACH '<database>' AS <name>;",
         "",
-        "CELLS:",
+        "DATABASES:",
     ]
 
     # --- Generated: cells + descriptions ---
     cell_views = {}  # {name: set of view names}
     for name in sorted(_known_cells):
-        with get_cell(name, warm_vec=False) as db:
+        with get_cell(name) as db:
             if db:
-                desc = get_meta(db, 'description') or f"Cell: {name}"
+                desc = get_meta(db, 'description') or f"Database: {name}"
                 parts.append(f"  {name}: {desc}")
                 try:
                     views = {r[0] for r in db.execute(
@@ -450,7 +303,7 @@ def _build_query_description() -> str:
         sig = tuple(sorted(views))
         sig_to_cells[sig].append(name)
 
-    parts.extend(["", "CELL TYPES:"])
+    parts.extend(["", "DATABASE TYPES:"])
     for sig, cells in sorted(sig_to_cells.items(), key=lambda x: x[1][0]):
         view_list = ', '.join(sig) if sig else '(no views)'
         cell_list = ', '.join(cells)
@@ -459,24 +312,24 @@ def _build_query_description() -> str:
     parts.extend([
         "",
         "MCP STARTER:",
-        "- Normal path: choose the cell that matches the user's task, then call `@orient` in that cell.",
-        "- `@orient` is the cell manual: schema, views, presets, examples, traps, packaged cell instructions, and local notes when present.",
+        "- Normal path: choose the database that matches the user's task, then call `@orient` in that database.",
+        "- `@orient` is the database manual: what it holds, its views and their columns, the searches, and the saved queries.",
         "- Structural question: write SELECTs against the listed tables/views such as chunks, sections, sessions, files, or typed views.",
         "- Exact term, id, path, symbol, or quoted string: use `keyword('literal', 'SELECT id FROM ...')` as a table source.",
-        "- Multi-word names/phrases: quote the phrase inside keyword, for example `keyword('\"Northstar Coffee\"', 'SELECT id FROM chunks')`.",
+        "- Multi-word names/phrases: quote the phrase inside keyword, for example `keyword('\"Northstar Coffee\"')`.",
         "- Semantic question: use `vec_ops('similar:natural language target', 'SELECT id FROM ...')` as a table source.",
         "- Put scope limits in the second argument to `keyword` or `vec_ops`; do not depend on a later WHERE clause to shrink a huge pool.",
-        "- Join returned ids back to cell views so answers include concrete source, session, file, timestamp, and excerpt evidence.",
-        "- Coding-agent cells: `chunks.content` is a search clue and may be clipped. Use `@full id=...` to recover source bodies from `messages.file_body`.",
+        "- Join returned ids back to database views so answers include concrete source, session, file, timestamp, and excerpt evidence.",
+        "- Coding-agent databases: `chunks.content` is a search clue and may be clipped. Use `@full id=...` to recover source bodies (in `claude_code` also `tool_uses.tool_result`; elsewhere `messages.file_body`).",
         "- Coding-agent path recovery: use `@observed-file path=...` for Bash/stdout reads and `@file-history path=...` for ordered captures.",
-        "- Treat ranks/scores as local ordering signals within one query, not stable values across searches.",
-        "- Use the public Flex skills for deeper playbooks: general retrieval (`flex`), Claude Code sessions (`flex:sessions:claudecode`), and Codex sessions (`flex:sessions:codex`).",
+        "- Scores order one query's rows; they are not comparable between searches.",
+        "- The Flex skills go deeper: general retrieval (`flex`), Claude Code sessions (`flex:sessions:claudecode`), and Codex sessions (`flex:sessions:codex`).",
         "",
         "STARTER EXAMPLES:",
         "@orient",
         "SELECT name, description, params FROM _presets ORDER BY name",
-        "SELECT k.id, k.rank, k.snippet, c.session_id, c.position FROM keyword('\"release boundary\"', 'SELECT id FROM chunks') k JOIN chunks c ON c.id = k.id LIMIT 10",
-        "SELECT v.id, v.score, c.session_id, c.position, substr(c.content,1,500) AS preview FROM vec_ops('similar:release readiness', 'SELECT id FROM chunks') v JOIN chunks c ON c.id = v.id LIMIT 10",
+        "SELECT k.id, k.score AS word_score, k.snippet, c.session_id, c.position FROM keyword('\"release boundary\"') k JOIN chunks c ON c.id = k.id LIMIT 10",
+        "SELECT v.id, v.score, c.session_id, c.position, substr(c.content,1,500) AS preview FROM vec_ops('similar:release readiness pool:10') v JOIN chunks c ON c.id = v.id LIMIT 10",
         "@full id=<message_or_chunk_id>",
         "@observed-file path=<path-fragment>",
     ])
@@ -490,12 +343,25 @@ def _build_query_description() -> str:
 def _build_tool_description() -> str:
     """Build tool description — concise activation guidance for agents."""
     return (
-        "Flex indexes the user's conversations and knowledge bases. Each cell is a "
+        "Flex indexes the user's conversations and knowledge bases. Each is a "
         "self-describing SQLite database with chunks, embeddings, and graph intelligence; "
         "use Flex to search conversations, memories, changes, docs, coding-agent sessions, "
         "or project knowledge with SQL, @presets, keyword(), or vec_ops(). Choose the "
-        "cell that matches the task, then call @orient in that cell first."
+        "database that matches the task, then call @orient in that database first."
     )
+
+
+def _what_it_may_change() -> str:
+    from flex import settings
+    names = settings.get("writable", path=registry_module.REGISTRY_DB) or []
+    if "*" in names:
+        may = "It can write: an INSERT, UPDATE or DELETE changes the database, and is kept in the `history` database with who made it."
+    elif names:
+        may = (f"It reads, and changes nothing but {', '.join(f'`{n}`' for n in names)}: what is written there is kept in the "
+               "`history` database with who made it.")
+    else:
+        may = "It reads, and changes nothing."
+    return may + " It reads files, and runs no programs and writes no other files."
 
 
 def _build_tool_schema() -> dict:
@@ -503,6 +369,7 @@ def _build_tool_schema() -> dict:
     # Describe first: visiting each cell drops unusable ones from _known_cells.
     query_description = _build_query_description()
     cell_list = sorted(_known_cells)
+    from flex.registry import FLEX_HOME
     return {
         "type": "object",
         "properties": {
@@ -510,12 +377,12 @@ def _build_tool_schema() -> dict:
                 "type": "string",
                 "description": query_description,
             },
-            "cell": {
+            "database": {
                 "type": "string",
                 "description": (
-                    "Knowledge cell to query by exact name. Discoverable cells: "
+                    "Knowledge database to query by exact name. Discoverable databases: "
                     + (", ".join(cell_list) if cell_list else DEFAULT_CELL)
-                    + ". Active unlisted cells are accepted by exact name even though hidden from discovery."
+                    + ". Active unlisted databases are accepted by exact name even though hidden from discovery."
                 ),
                 "default": DEFAULT_CELL,
                 "examples": cell_list if cell_list else [DEFAULT_CELL],
@@ -525,6 +392,12 @@ def _build_tool_schema() -> dict:
                 "description": "Named parameters for preset queries (e.g. {\"days\": 7} for @digest)",
                 "additionalProperties": True,
             },
+            **({"language": {
+                "type": "string",
+                "enum": ["sql", "algebra"],
+                "description": "What query is written in. algebra is a program of relations, masks, weights and scores; @orient in either language lists what it offers.",
+                "default": "sql",
+            }} if (FLEX_HOME / "algebra.path").is_file() else {}),
         },
         "required": ["query"],
     }
@@ -547,8 +420,18 @@ def _log_max_age_days() -> float | None:
     return _declared_limit("FLEX_QUERY_LOG_MAX_AGE_DAYS")
 
 
+def _drop_old_logs(folder: Path) -> None:
+    """Delete the query history logs of a folder that nothing was added to for FLEX_QUERY_LOG_KEEP_DAYS."""
+    days = _declared_limit("FLEX_QUERY_LOG_KEEP_DAYS")
+    if days is None:
+        return
+    for log in (*folder.glob("*-history.jsonl"), *folder.glob("*-history.2???????.jsonl")):
+        if time.time() - log.stat().st_mtime > days * 86400:
+            log.unlink(missing_ok=True)
+
+
 def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
-    """Append query to cell's history JSONL. Fire-and-forget.
+    """Append query to cell's history JSONL, without its rows: what was asked, and how many came back. Fire-and-forget.
 
     Rotation: if the file exceeds the declared size or its oldest entry the
     declared age (flex/limits.py), rotate to {stem}-history.{date}.jsonl and start fresh.
@@ -569,7 +452,7 @@ def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
             "query": query,
             "result_count": result_count,
             "elapsed_ms": round(elapsed_ms, 1),
-            "result": parsed,
+            **({"error": parsed["error"]} if result_count == -1 else {}),
         }
 
         # Rotate if file is too large or too old
@@ -597,7 +480,13 @@ def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
                     pass
             if rotate:
                 rotated = cell_path.parent / f"{cell_path.stem}-history.{datetime.now().strftime('%Y%m%d')}.jsonl"
-                history_path.rename(rotated)
+                if rotated.exists():  # a second rotation on one day adds to the first
+                    with open(rotated, "ab") as whole, open(history_path, "rb") as more:
+                        shutil.copyfileobj(more, whole)
+                    history_path.unlink()
+                else:
+                    history_path.rename(rotated)
+                _drop_old_logs(cell_path.parent)
 
         # Write with restrictive permissions
         fd = os.open(str(history_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -607,37 +496,11 @@ def _log_query(cell: str, query: str, result_json: str, elapsed_ms: float):
         pass  # never break queries for logging
 
 
-def _relay_tool_available() -> bool:
-    """Only expose flex_relay when the websockets extra is installed."""
-    try:
-        import websockets  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
-_RELAY_TOOL = types.Tool(
-    name="flex_relay",
-    description=(
-        "Enable or disable remote MCP access. When enabled, this flex "
-        "server is reachable via a stable remote endpoint usable from "
-        "claude.ai and any MCP client. Per-machine, opt-in, reversible. "
-        "The MCP service must be restarted (systemctl --user restart "
-        "flex-mcp) for state changes to take effect — the tool returns "
-        "restart_required=true on start/stop."
-    ),
-    inputSchema={
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["start", "stop", "status"],
-                "description": "start = enable relay, stop = disable, status = check current state",
-            },
-        },
-        "required": ["action"],
-    },
-)
+# Claude Code saves a result to a file, in place of handing it to the model, once
+# it is longer than the tool declares (50,000 characters when it declares none).
+# This is the most Claude Code accepts. It cuts nothing here: a longer result is
+# still returned whole, and Claude Code then saves that one to a file.
+CLAUDE_CODE_RESULT_CHARS = 500_000
 
 
 @server.list_tools()
@@ -648,84 +511,10 @@ async def handle_list_tools() -> list[types.Tool]:
             name="flex",
             description=_build_tool_description(),
             inputSchema=_build_tool_schema(),
+            _meta={"anthropic/maxResultSizeChars": CLAUDE_CODE_RESULT_CHARS},
         )
     ]
-    if _relay_tool_available():
-        tools.append(_RELAY_TOOL)
     return tools
-
-
-async def _handle_flex_relay(arguments: dict | None) -> list[types.TextContent]:
-    """Toggle the relay state. Mirrors `flex relay` CLI behavior.
-
-    The MCP server cannot cleanly restart itself from inside a tool handler,
-    so start/stop actions return ``restart_required: true`` and expect the
-    caller to restart flex-mcp out-of-band.
-    """
-    arguments = arguments or {}
-    action = arguments.get("action", "status")
-
-    if not _relay_tool_available():
-        return [types.TextContent(type="text", text=json.dumps({
-            "error": "relay_unavailable",
-            "message": "relay requires the websockets package",
-        }))]
-
-    from flex.registry import FLEX_HOME
-    machine_id_path = FLEX_HOME / "machine_id"
-    flag_path = FLEX_HOME / "relay_enabled"
-
-    # Inline relay-state check keeps the public MCP tool self-contained.
-    def _enabled() -> bool:
-        if flag_path.exists():
-            return True
-        if machine_id_path.exists():
-            try:
-                flag_path.touch()
-            except OSError:
-                return False
-            return True
-        return False
-
-    if action == "status":
-        if _enabled() and machine_id_path.exists():
-            mid = machine_id_path.read_text().strip()
-            return [types.TextContent(type="text", text=json.dumps({
-                "enabled": True,
-                "machine_id": mid,
-                "endpoint": f"https://{mid}.getflex.dev/sse",
-            }))]
-        return [types.TextContent(type="text", text=json.dumps({"enabled": False}))]
-
-    if action == "stop":
-        # Preserve machine_id as persistent identity — just drop the flag.
-        # Keeps the claude.ai Connector URL stable across toggle cycles.
-        if flag_path.exists():
-            flag_path.unlink()
-        return [types.TextContent(type="text", text=json.dumps({
-            "enabled": False,
-            "restart_required": True,
-            "message": "Relay disabled. Restart flex-mcp service for changes to take effect.",
-        }))]
-
-    if action == "start":
-        FLEX_HOME.mkdir(parents=True, exist_ok=True)
-        if not machine_id_path.exists():
-            import uuid
-            machine_id_path.write_text(uuid.uuid4().hex[:8])
-        flag_path.touch()
-        mid = machine_id_path.read_text().strip()
-        return [types.TextContent(type="text", text=json.dumps({
-            "enabled": True,
-            "machine_id": mid,
-            "endpoint": f"https://{mid}.getflex.dev/sse",
-            "restart_required": True,
-            "message": "Relay enabled. Restart flex-mcp service to connect.",
-        }))]
-
-    return [types.TextContent(type="text", text=json.dumps({
-        "error": "unknown_action", "action": action,
-    }))]
 
 
 # Every limit below is a declared value: a default in flex/limits.py, overridden
@@ -734,8 +523,6 @@ async def _handle_flex_relay(arguments: dict | None) -> list[types.TextContent]:
 # state; this server does not restate it.
 #   FLEX_QUERY_TIMEOUT_S     seconds one query may run before it is cancelled
 #   FLEX_QUERY_CONCURRENCY   queries in flight before further ones are refused
-#   FLEX_GATE_TOKEN_LIMIT    deliver results over this many tokens in windows
-#   FLEX_GATE_FORCE_TOKEN_LIMIT  largest result a gate will hold or return
 _QUERY_TIMEOUT_S = _declared_limit("FLEX_QUERY_TIMEOUT_S")
 _QUERY_CONCURRENCY = _declared_limit("FLEX_QUERY_CONCURRENCY", int)
 _QUERY_SEMAPHORE = (
@@ -746,255 +533,14 @@ _QUERY_SEMAPHORE = (
 # tool schema, and used by every entry point.
 DEFAULT_CELL = os.environ.get("FLEX_DEFAULT_CELL") or "claude_code"
 
-# Response gate — off unless declared.  A declared gate delivers a large result
-# as lossless, labelled windows; it never discards rows.
 _CHARS_PER_TOKEN = 3.5
-_GATE_TOKEN_LIMIT = _declared_limit("FLEX_GATE_TOKEN_LIMIT", int)
-_GATE_CHAR_LIMIT = (
-    int(_GATE_TOKEN_LIMIT * _CHARS_PER_TOKEN) if _GATE_TOKEN_LIMIT else None
+
+
+# Who is asking, in the order the launcher itself reads them.
+_CALLER_KEYS = (
+    "FLEXSQL_ACTOR_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "FLEX_RUNTIME_SESSION_ID",
 )
-_GATE_FORCE_LIMIT = _declared_limit("FLEX_GATE_FORCE_TOKEN_LIMIT", int)
-_GATE_FORCE_CHAR_LIMIT = (
-    int(_GATE_FORCE_LIMIT * _CHARS_PER_TOKEN) if _GATE_FORCE_LIMIT else None
-)
-# Presets exempt from the response gate. orient is the introspection entry
-# point — it must always return whole. Aliases mirror engine.execute_preset.
-_UNGATED_PRESETS = frozenset({
-    'orient', 'help', 'info', 'about', 'introspect', 'orientation',
-})
-
-
-def _is_ungated_preset(query: str) -> bool:
-    """True if query is a gate-exempt preset (orient + aliases)."""
-    q = query.lstrip()
-    if not q.startswith('@'):
-        return False
-    return q[1:].split()[0].lower() in _UNGATED_PRESETS if len(q) > 1 else False
-
-
-# Window sizes apply only when a gate is declared.
-_PREVIEW_CHAR_BUDGET = int(os.environ.get("FLEX_GATE_FIRST_WINDOW_CHARS") or 2000)
-_CONTINUATION_CHAR_BUDGET = int(
-    os.environ.get("FLEX_GATE_WINDOW_CHARS") or 28_000
-)
-_RESULT_WINDOWS = ResultWindowStore(
-    ttl_seconds=_declared_limit("FLEX_RESULT_WINDOW_TTL"),
-    max_entries=_declared_limit("FLEX_RESULT_WINDOW_COUNT", int),
-    max_result_chars=_GATE_FORCE_CHAR_LIMIT,
-)
-
-
-def _query_needs_vectors(
-    db: sqlite3.Connection,
-    query: str,
-    *,
-    cell: str | None = None,
-) -> bool:
-    """Return whether a query actually needs the per-cell VectorCache.
-
-    Structural SQL, FTS, and most presets must stay cheap on a cold MCP
-    process.  In particular, source-recovery presets such as ``@full`` should
-    never allocate a multi-gigabyte embedding matrix merely to fetch one row.
-    Preset SQL is inspected before execution so custom semantic presets still
-    warm on demand.
-    """
-    from flex.retrieve.vec_ops import query_uses_vector_form as query_uses_vec_ops
-
-    sql = query.strip().lstrip("!").lstrip()
-    if query_uses_vec_ops(sql):
-        return True
-    if not sql.startswith("@"):
-        return False
-
-    name = sql[1:].split(None, 1)[0].lower() if len(sql) > 1 else ""
-    if not name:
-        return False
-    try:
-        from flex.retrieve.presets import PresetLoader
-
-        preset = PresetLoader(db).load(name)
-    except (KeyError, ValueError, sqlite3.Error):
-        # A few pre-envelope cells retained only ``name, sql``; keep their
-        # vector warmup behavior until those artifacts are rebuilt.
-        try:
-            row = db.execute(
-                "SELECT sql FROM _presets WHERE lower(name) = ?", (name,)
-            ).fetchone()
-        except sqlite3.Error:
-            return False
-        return bool(row and row[0] and query_uses_vec_ops(str(row[0])))
-    return any(
-        query_uses_vec_ops(str(item.get("sql") or ""))
-        for item in preset.get("queries", [])
-    )
-
-
-def _refuse_oversized_result(result: str) -> str | None:
-    """The refusal for a result over FLEX_RESULT_MAX_BYTES, else None.
-
-    A result is returned whole or refused whole: it is never cut.  The refusal
-    names the size, the declared limit and how to narrow (a query: WHERE,
-    selected columns, a range).
-    """
-    max_bytes = _declared_limit("FLEX_RESULT_MAX_BYTES", int)
-    if max_bytes is None or not isinstance(result, str):
-        return None
-    if len(result) * 4 <= max_bytes:
-        return None  # cannot exceed: at most 4 bytes per character
-    size = len(result) if len(result) > max_bytes else len(result.encode("utf-8"))
-    if size <= max_bytes:
-        return None
-    return json.dumps({
-        "error": "result too large",
-        "result_bytes": size,
-        "limit_bytes": max_bytes,
-        "declared_by": "FLEX_RESULT_MAX_BYTES",
-        "hint": "Narrow the query (WHERE, selected columns, a range); "
-                "the result was refused whole, not cut.",
-    })
-
-
-def _execute_open_cell_query(
-    cell: str,
-    query: str,
-    db: sqlite3.Connection,
-    runtime_environ: dict[str, str] | None = None,
-    params: dict | None = None,
-) -> str:
-    """Execute one query against an already opened cell connection."""
-    # Time budget: declared (FLEX_QUERY_TIMEOUT_S, default in flex/limits.py).
-    timeout_s = _QUERY_TIMEOUT_S
-    if timeout_s is not None:
-        deadline = time.monotonic() + timeout_s
-
-        def _check_timeout():
-            if time.monotonic() > deadline:
-                return 1  # non-zero = abort
-            return 0
-
-        db.set_progress_handler(_check_timeout, 1000)  # check every 1K opcodes
-    else:
-        db.set_progress_handler(None, 0)
-
-    start = time.monotonic()
-    try:
-        result = execute_query(
-            db, query, cell=cell, runtime_environ=runtime_environ,
-            params=params,
-        )
-        elapsed_ms = (time.monotonic() - start) * 1000
-        refusal = _refuse_oversized_result(result)
-        if refusal is not None:
-            result = refusal
-        _log_query(cell, query, result, elapsed_ms)
-        return result
-    except sqlite3.OperationalError as e:
-        if 'interrupt' in str(e).lower() and timeout_s is not None:
-            error_msg = json.dumps({"error": f"Query timed out after {timeout_s}s"})
-        else:
-            msg = str(e)
-            hint = None
-            if "no such column" in msg or "no such table" in msg:
-                hint = 'Use @orient to see available views, columns, and tables.'
-            elif "not valid SQL" in msg.lower() or "near " in msg:
-                hint = 'Use @orient to see query examples and syntax.'
-            error_msg = json.dumps({"error": msg, **({"hint": hint} if hint else {})})
-        _log_query(cell, query, error_msg, (time.monotonic() - start) * 1000)
-        return error_msg
-    except Exception as e:
-        error_msg = json.dumps({"error": f"{type(e).__name__}: {e}"})
-        _log_query(cell, query, error_msg, (time.monotonic() - start) * 1000)
-        return error_msg
-
-
-def _unknown_cell_result(cell: str) -> str:
-    from flex.registry import retired_cell_message
-
-    retired = retired_cell_message(cell)
-    if retired:
-        return json.dumps({"error": retired, "retired": True})
-    available = sorted(_known_cells)
-    on_disk = set(discover_cells()) - set(available) - _unresolvable_logged
-    msg = {"error": f"Unknown cell: {cell}", "available": available}
-    if on_disk:
-        msg["also_on_disk"] = sorted(on_disk)
-    return json.dumps(msg)
-
-
-def _ensure_ledger_query_cell() -> bool:
-    """Provision Ledger on its first query without a separate install command.
-
-    Ledger owns its schema and registration lifecycle.  Once its bespoke CLI is
-    removed, ``cell=ledger`` itself must be a sufficient entry point for a new
-    Flex installation.  Existing inactive or retired registrations remain
-    unavailable; only an as-yet unregistered Ledger cell is created here.
-    """
-    metadata = registry_cell_metadata("ledger")
-    if metadata is not None:
-        active = bool(metadata.get("active", 1))
-        if active:
-            _known_cells.add("ledger")
-        return active
-
-    from flex.registry import retired_cell_message
-
-    if retired_cell_message("ledger"):
-        return False
-
-    from flex.modules.extension.ledger.install import open_ledger
-
-    conn = open_ledger()
-    conn.close()
-    metadata = registry_cell_metadata("ledger")
-    if metadata and metadata.get("active", 1):
-        _known_cells.add("ledger")
-        return True
-    return False
-
-
-def _execute_ledger_mutation_query(
-    cell: str,
-    query: str,
-    runtime_environ: dict[str, str] | None = None,
-) -> str:
-    """Execute the writable contract owned by the Ledger cell."""
-    if _explicit_cells and cell not in _explicit_cells:
-        return _unknown_cell_result(cell)
-    if not _ensure_ledger_query_cell():
-        return _unknown_cell_result(cell)
-
-    from flex.modules.extension.ledger.install import open_ledger
-    from flex.modules.extension.ledger.sql import (
-        execute_mutation,
-        register_functions,
-    )
-
-    query_environ = dict(os.environ)
-    query_environ.update(runtime_environ or {})
-    try:
-        author = resolve_runtime_seed(
-            environ=query_environ, require_cell_id=False
-        )
-    except ValueError:
-        author = None
-
-    start = time.monotonic()
-    conn = open_ledger()
-    try:
-        register_functions(
-            conn,
-            author_provider=author.cell if author else None,
-            author_session_id=author.session_id if author else None,
-            author_source=author.source if author else None,
-        )
-        try:
-            result = execute_mutation(conn, query)
-        except sqlite3.DatabaseError as exc:
-            result = json.dumps({"error": str(exc)})
-        _log_query(cell, query, result, (time.monotonic() - start) * 1000)
-        return result
-    finally:
-        conn.close()
 
 
 def _execute_cell_query(
@@ -1002,55 +548,35 @@ def _execute_cell_query(
     query: str,
     runtime_environ: dict[str, str] | None = None,
     params: dict | None = None,
+    notices: list[str] | None = None,
+    language: str = "sql",
 ) -> str:
-    """Synchronous cell query — warm vectors only for semantic execution."""
-    target_opener = registry_query_target_opener(cell)
-    if target_opener is not None:
-        if _explicit_cells and cell not in _explicit_cells:
-            return _unknown_cell_result(cell)
-        try:
-            with target_opener(
-                query=query,
-                vector_state_resolver=None,
-                explicit_cells=tuple(sorted(_explicit_cells)),
-                available_cells=tuple(sorted(_known_cells)),
-            ) as db:
-                return _execute_open_cell_query(
-                    cell, query, db, runtime_environ=runtime_environ,
-                    params=params,
-                )
-        except (OSError, RuntimeError, sqlite3.DatabaseError) as exc:
-            result = json.dumps({"error": str(exc)})
-            _log_query(cell, query, result, 0.0)
-            return result
+    """The one path of every query: the MCP tool, the /query address and `flex search` hand it to flexSQL as it was
+    given, and hand back what flexSQL answers. What may be asked, changed or returned is decided there, not here.
 
-    if cell == "ledger":
-        if _explicit_cells and cell not in _explicit_cells:
-            return _unknown_cell_result(cell)
-        from flex.modules.extension.ledger.sql import mutation_operation
-        if mutation_operation(query) is not None:
-            return _execute_ledger_mutation_query(
-                cell, query, runtime_environ=runtime_environ
-            )
-        if not _ensure_ledger_query_cell():
-            return _unknown_cell_result(cell)
-    with get_cell(cell, warm_vec=False) as db:
-        if db is None:
-            return _unknown_cell_result(cell)
-        if not _query_needs_vectors(db, query, cell=cell):
-            return _execute_open_cell_query(
-                cell, query, db, runtime_environ=runtime_environ,
-                params=params,
-            )
-
-    # Semantic queries pay the cold-cache cost for their selected cell only.
-    with get_cell(cell, warm_vec=True) as db:
-        if db is None:
-            return _unknown_cell_result(cell)
-        return _execute_open_cell_query(
-            cell, query, db, runtime_environ=runtime_environ,
-            params=params,
-        )
+    FLEXSQL_TOOL says who asks: an agent, for whom flexSQL runs no programs and writes no other files.
+    FLEXSQL_DATABASES is the list a server was started with, where it was kept to some."""
+    if not _FLEXSQL_LAUNCHER.is_file():
+        return json.dumps({"error": f"flexSQL is not installed at {_FLEXSQL_LAUNCHER}, and nothing else answers a query"})
+    env = {**os.environ, "FLEXSQL_TOOL": "1", "FLEXSQL_REGISTRY": str(registry_module.REGISTRY_DB)}
+    caller = next((runtime_environ[key] for key in _CALLER_KEYS if (runtime_environ or {}).get(key)), None)
+    if caller:
+        env["FLEXSQL_ACTOR_SESSION"] = caller
+    if _explicit_cells:
+        env["FLEXSQL_DATABASES"] = ",".join(sorted(_explicit_cells))
+    started = time.monotonic()
+    try:
+        done = portable.run(
+            [*_flexsql_command(_FLEXSQL_LAUNCHER), "-request"],
+            input=json.dumps({"database": cell, "query": query, "params": params, "language": language}),
+            timeout=_QUERY_TIMEOUT_S, env=env)
+        result = done.stdout.rstrip("\n") or json.dumps({"error": done.stderr.strip() or f"flexsql ended with {done.returncode}"})
+        if notices is not None:
+            notices += [line.strip() for line in done.stderr.splitlines() if line.strip()]
+    except subprocess.TimeoutExpired:
+        result = json.dumps({"error": f"Query timed out after {_QUERY_TIMEOUT_S}s"})
+    _log_query(cell, query, result, (time.monotonic() - started) * 1000)
+    return result
 
 
 def _token_header(result_json: str) -> tuple[int, int, str]:
@@ -1082,36 +608,11 @@ def _token_header(result_json: str) -> tuple[int, int, str]:
     return row_count, est_tokens, header
 
 
-def _continuation_owner(runtime_environ: dict[str, str]) -> str:
-    """Return a process-local caller key without exposing runtime identity."""
-    if runtime_environ:
-        encoded = json.dumps(
-            sorted(runtime_environ.items()), separators=(",", ":")
-        ).encode("utf-8")
-        return "runtime:" + hashlib.sha256(encoded).hexdigest()
-    try:
-        return f"mcp-session:{id(server.request_context.session)}"
-    except (AttributeError, LookupError):
-        return "anonymous"
-
-
-def _window_response(payload: dict, *, continuation: bool = False) -> str:
-    label = "continuation" if continuation else "windowed"
-    return (
-        f"[{payload.get('row_count', 0)} rows, "
-        f"~{payload.get('estimated_tokens', 0) / 1000:.1f}K tok — {label}]\n"
-        + json.dumps(payload, indent=2, ensure_ascii=False, default=str)
-    )
-
-
 @server.call_tool()
 async def handle_call_tool(
     name: str, arguments: dict | None
 ) -> list[types.TextContent]:
     """Handle flex tool calls. Runs DB work in executor to avoid blocking."""
-    if name == "flex_relay":
-        return await _handle_flex_relay(arguments)
-
     # ``flex_search`` remains callable for already-installed clients, but is
     # deliberately not advertised: new clients should receive one universal
     # tool named ``flex``.
@@ -1129,45 +630,22 @@ async def handle_call_tool(
             "limit_bytes": max_query_bytes,
             "declared_by": "FLEX_MAX_QUERY_BYTES",
         }))]
-    cell = arguments.get("cell", DEFAULT_CELL)
+    # A tool list that was read before this version names the parameter cell.
+    cell = arguments.get("database") or arguments.get("cell") or DEFAULT_CELL
     try:
         request_meta = server.request_context.meta
-        runtime_environ = environment_from_request_metadata(
-            request_meta.model_dump(exclude_none=True) if request_meta else None
-        )
+        metadata = request_meta.model_dump(exclude_none=True) if request_meta else {}
     except LookupError:
-        runtime_environ = {}
+        metadata = {}
+    runtime_environ = environment_from_request_metadata(metadata)
 
-    # Named parameters travel as a typed dict, never re-serialised as text:
-    # an integer stays an integer and a string stays a string, whatever it
-    # looks like.  Preset queries read them by name; plain SQL binds them.
-    params_arg = arguments.get("params") or {}
-    if not isinstance(params_arg, dict):
-        return [types.TextContent(type="text", text=json.dumps({
-            "error": "params must be an object of named values",
-        }))]
+    params_arg = arguments.get("params")
 
-    # ``!`` continues the immutable result snapshot created by the same
-    # unprefixed query.  It never executes the SQL a second time.
-    continuation_requested = False
-    if query.startswith('!'):
-        continuation_requested = True
-        query = query[1:].lstrip()
+    language = arguments.get("language") or "sql"
 
-    # orient (+ aliases) is never gated — introspection must return whole.
-    ungated = _is_ungated_preset(query)
-    owner = _continuation_owner(runtime_environ)
-
-    if continuation_requested:
-        payload = _RESULT_WINDOWS.continue_result(
-            owner=owner,
-            cell=cell,
-            query=query,
-            page_chars=_CONTINUATION_CHAR_BUDGET,
-        )
-        return [types.TextContent(
-            type="text", text=_window_response(payload, continuation=True)
-        )]
+    # Claude Code names the call and not the session; the call's id leads to its session in claude_code.tool_uses.
+    if not runtime_environ and metadata.get("claudecode/toolUseId"):
+        runtime_environ = {"FLEXSQL_ACTOR_SESSION": str(metadata["claudecode/toolUseId"])}
 
     semaphore = _QUERY_SEMAPHORE
     if semaphore is not None and semaphore.locked():
@@ -1186,7 +664,7 @@ async def handle_call_tool(
             None,
             partial(
                 _execute_with_notices, cell, query, runtime_environ,
-                params_arg or None,
+                params_arg or None, language,
             ),
         )
     finally:
@@ -1194,60 +672,16 @@ async def handle_call_tool(
             semaphore.release()
     result, notices = outcome
 
-    # Token estimate header + gate
-    row_count, est_tokens, header = _token_header(result)
+    _, _, header = _token_header(result)
     if notices:
         header = header[:-1] + " — " + "; ".join(notices) + "]"
-
-    if (
-        _GATE_TOKEN_LIMIT is not None
-        and not ungated
-        and est_tokens > _GATE_TOKEN_LIMIT
-    ):
-        payload = _RESULT_WINDOWS.start(
-            owner=owner,
-            cell=cell,
-            query=query,
-            result_json=result,
-            row_count=row_count,
-            estimated_tokens=est_tokens,
-            page_chars=_PREVIEW_CHAR_BUDGET,
-        )
-        return [types.TextContent(type="text", text=_window_response(payload))]
-
-    # A fresh unprefixed query always supersedes any older continuation with
-    # the same caller/cell/query address.
-    _RESULT_WINDOWS.discard(owner, cell, query)
-
-    # Only a declared force limit can refuse an orientation, and then with
-    # valid JSON rather than a slice through the serialized result.
-    if (
-        ungated
-        and _GATE_FORCE_LIMIT is not None
-        and est_tokens > _GATE_FORCE_LIMIT
-    ):
-        error = {
-            "status": "result_too_large",
-            "row_count": row_count,
-            "estimated_tokens": est_tokens,
-            "limit_tokens": _GATE_FORCE_LIMIT,
-            "declared_by": "FLEX_GATE_FORCE_TOKEN_LIMIT",
-        }
-        return [types.TextContent(
-            type="text", text=f"{header}\n{json.dumps(error, indent=2)}"
-        )]
-
     return [types.TextContent(type="text", text=f"{header}\n{result}")]
 
 
-def _execute_with_notices(cell, query, runtime_environ, params):
-    """Executor entry: run the query. Vector staleness notices no longer exist:
-    statements read rows newer than the serving store from the source."""
-    if params:
-        result = _execute_cell_query(cell, query, runtime_environ, params)
-    else:
-        result = _execute_cell_query(cell, query, runtime_environ)
-    return result, []
+def _execute_with_notices(cell, query, runtime_environ, params, language="sql"):
+    """Executor entry: the answer, and what flexSQL said beside it."""
+    notices: list[str] = []
+    return _execute_cell_query(cell, query, runtime_environ, params, notices, language), notices
 
 
 # ============================================================

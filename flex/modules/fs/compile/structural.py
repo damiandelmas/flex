@@ -1,6 +1,6 @@
 """Filesystem-owned structural (no-embed, multi-root) profile.
 
-This is the replacement contract for the former Instant projection.  It uses
+It uses
 the ordinary Filesystem schema and atomic writer; only selection discovery is
 special.  Source ids are rooted at ``/`` so two selected directories cannot
 collide on the same relative filename.
@@ -34,7 +34,7 @@ def selections_from_meta(conn: sqlite3.Connection) -> tuple[Path, ...]:
     except (TypeError, ValueError) as exc:
         raise StructuralRecipeError("invalid structural selections recipe") from exc
     if not isinstance(raw, list) or not raw:
-        raise StructuralRecipeError("structural cell has no selections recipe")
+        raise StructuralRecipeError("structural database has no selections recipe")
     selections = tuple(Path(value).expanduser().resolve() for value in raw)
     missing = [str(path) for path in selections if not path.is_dir()]
     if missing:

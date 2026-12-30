@@ -2,9 +2,9 @@
 """
 Backfill: generate file body sub-chunks from Read/Edit tool results.
 
-Prior to this patch, only Write tool inputs were sub-chunked via
-_ingest_file_body(). Read/Edit tool results (the actual file content
-returned by Claude Code) were never captured for sub-chunking.
+At ingest, Write tool inputs are sub-chunked by _ingest_file_body(). This pass
+covers sessions stored without sub-chunks for Read/Edit tool results (the
+actual file content returned by Claude Code).
 
 This backfill re-reads JSONL files, extracts tool_result content for
 Read/Edit operations, strips line number prefixes (Read), and feeds

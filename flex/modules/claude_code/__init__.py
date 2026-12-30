@@ -6,7 +6,6 @@ Exports:
                       resolve before first enrichment pass. Other
                       coding-agent modules may reuse this substrate.
     run_enrichment    public install-time enrichment pipeline
-                      (formerly install._run_enrichment_quiet).
 """
 
 # Single source of truth for coding-agent enrichment stub tables.

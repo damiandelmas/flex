@@ -1,5 +1,5 @@
 -- @name: orient
--- @description: Filesystem structural cell — the live contract for a recipe-driven, no-embed folder union.
+-- @description: Filesystem structural database — the live contract for a recipe-driven, no-embed folder union.
 -- @multi: true
 --
 
@@ -8,7 +8,7 @@ SELECT datetime('now','localtime') AS now;
 
 -- @query: about
 SELECT COALESCE((SELECT value FROM _meta WHERE key='description'),
-                'Filesystem structural cell') AS description,
+                'Filesystem structural database') AS description,
        'filesystem-structural' AS profile;
 
 -- @query: embed_mode
@@ -27,14 +27,14 @@ UNION ALL
 SELECT 'sources', group_concat(name, ', ') FROM pragma_table_info('sources');
 
 -- @query: search_surface
-SELECT 'keyword(''term'', ''SELECT id FROM chunks'')' AS how,
+SELECT 'keyword(''term'')' AS how,
        'FTS5 exact-term/phrase search; scope with the second argument or source_id.' AS note
 UNION ALL
 SELECT 'source_id',
        'Absolute source path — the primary structural axis for path scoping.'
 UNION ALL
 SELECT 'file_uuid',
-       'Optional stable file identity for joining exact file provenance to other cells.';
+       'Optional stable file identity for joining exact file provenance to other databases.';
 
 -- @query: presets
 SELECT name, description, params FROM _presets ORDER BY name;

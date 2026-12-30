@@ -19,7 +19,7 @@ def run(
 ) -> int:
     path = resolve_cell(cell_name)
     if path is None:
-        print(f"[{cell_name}] cell not found", file=sys.stderr)
+        print(f"[{cell_name}] database not found", file=sys.stderr)
         return 2
     total_embedded = 0
     while True:
@@ -69,7 +69,7 @@ def run(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cell", default="pi")
+    parser.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default="pi")
     parser.add_argument("--wait-seconds", type=float, default=3600)
     parser.add_argument("--batch-chunks", type=int, default=500)
     args = parser.parse_args()

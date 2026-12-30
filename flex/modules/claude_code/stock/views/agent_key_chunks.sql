@@ -1,5 +1,5 @@
 -- @name: agent_key_chunks
--- @description: High-signal agent timeline chunks for coding-agent cells.
+-- @description: High-signal agent timeline chunks for coding-agent databases.
 -- Use as a pre-filter for intent, edits, delegation, failures, and summary/gap retrieval.
 
 DROP VIEW IF EXISTS agent_key_chunks;

@@ -7,7 +7,7 @@ table with parent/child columns — claude_code delegations, markdown section
 hierarchy, reply trees, etc.
 
 The claude_code wrapper (``build_delegation_graph``) calls the primitive with
-delegation-specific defaults to preserve the pre-refactor signature.
+delegation-specific defaults.
 """
 
 from collections import deque

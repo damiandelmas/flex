@@ -2,7 +2,7 @@
 
 Single bulk SQL query loads all chunks for eligible sessions.
 HDBSCAN runs on pre-computed _raw_chunks.embedding. Span selection
-uses text entropy. No re-embedding. Total runtime: ~30s.
+uses text entropy. No re-embedding.
 
 Output: _enrich_session_summary table (source_id PK -> auto-JOINs sessions view)
 """
@@ -41,17 +41,12 @@ CREATE TABLE IF NOT EXISTS _enrich_session_summary (
 
 COMMIT_INTERVAL = 100
 
-# Bound on cumulative eligible-chunk rows resident at once. `run()` used to
-# `fetchall()` every missing session's chunks in one query (~5.05KB/chunk +
-# ~22MB fixed, measured linear in chunk count — see
-# changes/code/2026-07-16_enrich-summary-unbounded-fetchall onboard,
-# extrapolated ~4.8GB at 944,585 live chunks). Paging on the session_id axis
-# — never splitting one session's chunks across a page — bounds peak
-# resident rows to roughly this many (plus the one session that tips a page
-# over, since a single session is never split). Mirrors the rowid-cursor
-# pager shape in flex/gpu/fp16_reembed.py::_iter_chunk_pages (260713-1452),
-# adapted to a grouping boundary the consumer (per-session HDBSCAN) cannot
-# tolerate being split.
+# Bound on cumulative eligible-chunk rows resident at once: fetching every
+# missing session's chunks in one query takes memory in proportion to their
+# number. Paging on the session_id axis — never splitting one session's chunks
+# across a page, which the consumer (per-session HDBSCAN) cannot tolerate —
+# bounds peak resident rows to roughly this many (plus the one session that
+# tips a page over, since a single session is never split).
 FP_PAGE_ROWS = int(os.environ.get("FLEX_FP_PAGE_ROWS", "5000"))
 
 
@@ -67,6 +62,7 @@ def _session_chunk_counts(db, session_ids):
     db.execute("CREATE TEMP TABLE _fp_incr (source_id TEXT PRIMARY KEY)")
     db.executemany("INSERT INTO _fp_incr VALUES (?)",
                    [(sid,) for sid in session_ids])
+    db.commit()     # the list is this connection's own; leave no transaction open
     try:
         counts = db.execute("""
             SELECT e.source_id, COUNT(*)
@@ -77,7 +73,8 @@ def _session_chunk_counts(db, session_ids):
             GROUP BY e.source_id
         """).fetchall()
     finally:
-        db.execute("DROP TABLE IF EXISTS _fp_incr")
+        db.execute("DROP TABLE IF EXISTS temp._fp_incr")
+        db.commit()
     return {r[0]: r[1] for r in counts}
 
 
@@ -110,8 +107,7 @@ def _session_batches(db, session_ids, page_rows=FP_PAGE_ROWS):
 def _fetch_session_chunks(db, batch):
     """Bulk-load (source_id, chunk-dict) rows for one batch of session ids.
 
-    Same query/shape as the original single-shot load — scoped to `batch`
-    instead of every missing session — grouped by source_id. Embedding
+    Scoped to `batch`, grouped by source_id. Embedding
     arrays are copied out of the fetched row tuples (`.copy()`) so the page's
     row/BLOB objects are fully collectible once this function returns; a
     bare `np.frombuffer` view keeps its backing bytes object alive via
@@ -121,6 +117,7 @@ def _fetch_session_chunks(db, batch):
     db.execute("CREATE TEMP TABLE _fp_incr (source_id TEXT PRIMARY KEY)")
     db.executemany("INSERT INTO _fp_incr VALUES (?)",
                    [(sid,) for sid in batch])
+    db.commit()
     try:
         rows = db.execute("""
             SELECT e.source_id, c.id, c.embedding, c.content,
@@ -166,10 +163,8 @@ def run(db, page_rows=None):
     Loads chunks in bounded session-grouped pages (see `_session_batches`)
     instead of one `fetchall()` across every missing session at once — peak
     resident chunk rows is bounded by `page_rows` (default FP_PAGE_ROWS, plus
-    at most one oversized session), not by the total backlog. Output is
-    identical to the unpaged form: every missing session is still processed
-    exactly once, same fingerprint algorithm, same fence — only the load is
-    chunked.
+    at most one oversized session), not by the total backlog. Every missing
+    session is processed exactly once; only the load is chunked.
 
     Args:
         page_rows: override for the per-page eligible-chunk row cap. Defaults
@@ -181,6 +176,7 @@ def run(db, page_rows=None):
         page_rows = FP_PAGE_ROWS
 
     db.execute(CREATE_TABLE)
+    db.commit()
 
     # Find eligible sessions not yet fingerprinted
     eligible = db.execute(session_filter_sql()).fetchall()
@@ -198,6 +194,16 @@ def run(db, page_rows=None):
     hdbscan_count = 0
     short_count = 0
 
+    # Made outside any transaction and stored a hundred at a time: a fingerprint
+    # can take seconds, and new messages wait while the write lock is held.
+    ready = []
+
+    def store():
+        db.executemany("INSERT OR REPLACE INTO _enrich_session_summary "
+                       "(source_id, fingerprint_index) VALUES (?, ?)", ready)
+        db.commit()
+        ready.clear()
+
     for batch in _session_batches(db, missing_ids, page_rows=page_rows):
         session_chunks = _fetch_session_chunks(db, batch)
 
@@ -213,14 +219,11 @@ def run(db, page_rows=None):
                 fingerprint = build_short_fingerprint(chunks)
                 short_count += 1
 
-            db.execute("""
-                INSERT OR REPLACE INTO _enrich_session_summary
-                (source_id, fingerprint_index) VALUES (?, ?)
-            """, (sid, fingerprint))
+            ready.append((sid, fingerprint))
             processed += 1
 
-            if processed % COMMIT_INTERVAL == 0:
-                db.commit()
+            if len(ready) >= COMMIT_INTERVAL:
+                store()
 
         # Release this batch's chunk data (embedding arrays + content strings)
         # before the next batch is fetched — this is the actual bound: at
@@ -228,7 +231,7 @@ def run(db, page_rows=None):
         # the whole missing-session backlog.
         del session_chunks
 
-    db.commit()
+    store()
 
     if processed > 0:
         log_op(db, 'build_session_fingerprint', '_enrich_session_summary',

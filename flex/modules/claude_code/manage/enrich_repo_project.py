@@ -68,7 +68,7 @@ def build_repo_map(db) -> dict:
         WHERE repo_root IS NOT NULL AND repo_root != ''
     """).fetchall()
 
-    print(f"  {len(rows)} distinct repo_roots in cell")
+    print(f"  {len(rows)} distinct repo_roots in database")
 
     resolved = {}
     unresolved = []
@@ -88,7 +88,6 @@ def build_repo_map(db) -> dict:
     print(f"  Resolved: {len(resolved)}, Unresolved: {len(unresolved)}")
     if unresolved:
         print(f"  Unresolved (not in SOMA registry): {', '.join(unresolved)}")
-        print(f"  Tip: run `soma scan ~/projects` to register missing repos")
 
     return resolved
 
@@ -108,6 +107,18 @@ def persist_lookup(db, repo_map: dict):
     print(f"  Written {len(repo_map)} rows to _enrich_repo_identity")
 
 
+def _write(db, found: list, only_unknown: bool = False) -> int:
+    """Store (project, git_root, source_id) rows. Everything was worked out
+    before: the write lock is held for a moment, and new messages do not wait."""
+    done = 0
+    for i in range(0, len(found), 500):
+        done += db.executemany(
+            "UPDATE _raw_sources SET project = ?, git_root = ? WHERE source_id = ?"
+            + (" AND git_root IS NULL" if only_unknown else ""), found[i:i + 500]).rowcount
+        db.commit()
+    return done
+
+
 def backfill_from_soma_hash(db) -> int:
     """
     Primary: update project + git_root from SOMA repo_root hash.
@@ -118,44 +129,21 @@ def backfill_from_soma_hash(db) -> int:
     the COUNT(*) vote for sessions with no other SOMA signal.
     """
     infra_excl = infra_repo_exclude_sql('eri.repo_path')
-    result = db.execute(f"""
-        UPDATE _raw_sources
-        SET
-            project = (
-                SELECT eri.project
-                FROM _edges_source es
-                JOIN _edges_repo_identity edri ON es.chunk_id = edri.chunk_id
-                JOIN _enrich_repo_identity eri ON edri.repo_root = eri.repo_root
-                WHERE es.source_id = _raw_sources.source_id
-                  AND eri.project IS NOT NULL AND eri.project != ''
-                  AND {infra_excl}
-                GROUP BY edri.repo_root
-                ORDER BY COUNT(*) DESC
-                LIMIT 1
-            ),
-            git_root = (
-                SELECT eri.repo_path
-                FROM _edges_source es
-                JOIN _edges_repo_identity edri ON es.chunk_id = edri.chunk_id
-                JOIN _enrich_repo_identity eri ON edri.repo_root = eri.repo_root
-                WHERE es.source_id = _raw_sources.source_id
-                  AND eri.repo_path IS NOT NULL AND eri.repo_path != ''
-                  AND {infra_excl}
-                GROUP BY edri.repo_root
-                ORDER BY COUNT(*) DESC
-                LIMIT 1
-            )
-        WHERE EXISTS (
-            SELECT 1
-            FROM _edges_source es
-            JOIN _edges_repo_identity edri ON es.chunk_id = edri.chunk_id
-            JOIN _enrich_repo_identity eri ON edri.repo_root = eri.repo_root
-            WHERE es.source_id = _raw_sources.source_id
-              AND eri.project IS NOT NULL AND eri.project != ''
-              AND {infra_excl}
-        )
-    """)
-    return result.rowcount
+    votes = db.execute(f"""
+        SELECT es.source_id, eri.project, eri.repo_path, COUNT(*) AS n
+        FROM _edges_repo_identity edri
+        JOIN _enrich_repo_identity eri ON edri.repo_root = eri.repo_root
+        JOIN _edges_source es ON es.chunk_id = edri.chunk_id
+        WHERE eri.project IS NOT NULL AND eri.project != ''
+          AND {infra_excl}
+        GROUP BY es.source_id, edri.repo_root
+        ORDER BY es.source_id, n DESC, edri.repo_root
+    """).fetchall()
+    best = {}
+    for source_id, project, repo_path, _ in votes:
+        best.setdefault(source_id, (project, repo_path or None))
+    held = {r[0]: (r[1], r[2]) for r in db.execute("SELECT source_id, project, git_root FROM _raw_sources")}
+    return _write(db, [(p, g, s) for s, (p, g) in best.items() if s in held and held[s] != (p, g)])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -175,7 +163,7 @@ def backfill_from_primary_cwd(db, soma_map: dict) -> int:
       _project_from_git_root(cwd) → if no git at all
     """
     rows = db.execute("""
-        SELECT source_id, primary_cwd
+        SELECT source_id, primary_cwd, project
         FROM _raw_sources
         WHERE git_root IS NULL
           AND primary_cwd IS NOT NULL
@@ -185,9 +173,11 @@ def backfill_from_primary_cwd(db, soma_map: dict) -> int:
     if not rows:
         return 0
 
-    updated = 0
-    for source_id, cwd in rows:
-        git_root = _git_root_from_path(cwd)
+    found, roots = [], {}
+    for source_id, cwd, known in rows:
+        if cwd not in roots:
+            roots[cwd] = _git_root_from_path(cwd)
+        git_root = roots[cwd]
 
         if git_root:
             project = soma_map.get(git_root) or _project_from_git_root(git_root)
@@ -195,15 +185,10 @@ def backfill_from_primary_cwd(db, soma_map: dict) -> int:
             # Not a git repo — use cwd directly, no git_root
             project = _project_from_git_root(cwd)
             git_root = None
+        if git_root or project != known:
+            found.append((project, git_root, source_id))
 
-        db.execute(
-            "UPDATE _raw_sources SET project = ?, git_root = ? WHERE source_id = ? AND git_root IS NULL",
-            (project, git_root, source_id)
-        )
-        if db.execute("SELECT changes()").fetchone()[0]:
-            updated += 1
-
-    return updated
+    return _write(db, found, only_unknown=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -241,19 +226,13 @@ def backfill_from_target_files(db, soma_map: dict) -> int:
         if git_root:
             session_root_votes[source_id][git_root] += n
 
-    updated = 0
+    found = []
     for source_id, root_votes in session_root_votes.items():
         git_root = max(root_votes, key=lambda k: root_votes[k])
         project = soma_map.get(git_root) or _project_from_git_root(git_root)
+        found.append((project, git_root, source_id))
 
-        db.execute(
-            "UPDATE _raw_sources SET project = ?, git_root = ? WHERE source_id = ? AND git_root IS NULL",
-            (project, git_root, source_id)
-        )
-        if db.execute("SELECT changes()").fetchone()[0]:
-            updated += 1
-
-    return updated
+    return _write(db, found, only_unknown=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -268,26 +247,17 @@ def upgrade_from_git_root(db) -> int:
     Fixes path-derived names that were wrong (e.g. worktree-dir → canonical-name).
     Pure SQL — no subprocess.
     """
-    result = db.execute("""
-        UPDATE _raw_sources
-        SET project = (
-            SELECT eri.project
-            FROM _enrich_repo_identity eri
-            WHERE eri.repo_path = _raw_sources.git_root
-            LIMIT 1
-        )
-        WHERE git_root IS NOT NULL
-          AND NOT EXISTS (
+    rows = db.execute("""
+        SELECT rs.project, eri.project, rs.git_root, rs.source_id
+        FROM _raw_sources rs
+        JOIN _enrich_repo_identity eri ON eri.repo_path = rs.git_root
+        WHERE NOT EXISTS (
               SELECT 1 FROM _edges_source es
               JOIN _edges_repo_identity edri ON es.chunk_id = edri.chunk_id
-              WHERE es.source_id = _raw_sources.source_id
+              WHERE es.source_id = rs.source_id
           )
-          AND EXISTS (
-              SELECT 1 FROM _enrich_repo_identity eri
-              WHERE eri.repo_path = _raw_sources.git_root
-          )
-    """)
-    return result.rowcount
+    """).fetchall()
+    return _write(db, [(new, root, source_id) for old, new, root, source_id in rows if old != new])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -299,34 +269,18 @@ def backfill_from_delegations(db) -> int:
     Agents are ephemeral — no cwd, no files. Their project IS their parent's.
     Walk _edges_delegations to inherit project + git_root from spawning session.
     """
-    result = db.execute("""
-        UPDATE _raw_sources
-        SET
-            project = (
-                SELECT rs_parent.project
-                FROM _edges_delegations d
-                JOIN _raw_sources rs_parent
-                  ON COALESCE(d.parent_source_id, substr(d.chunk_id, 1, 36)) = rs_parent.source_id
-                WHERE d.child_session_id = _raw_sources.source_id
-                  AND rs_parent.project IS NOT NULL AND rs_parent.project != ''
-                LIMIT 1
-            ),
-            git_root = (
-                SELECT rs_parent.git_root
-                FROM _edges_delegations d
-                JOIN _raw_sources rs_parent
-                  ON COALESCE(d.parent_source_id, substr(d.chunk_id, 1, 36)) = rs_parent.source_id
-                WHERE d.child_session_id = _raw_sources.source_id
-                  AND rs_parent.git_root IS NOT NULL
-                LIMIT 1
-            )
-        WHERE _raw_sources.git_root IS NULL
-          AND EXISTS (
-              SELECT 1 FROM _edges_delegations d
-              WHERE d.child_session_id = _raw_sources.source_id
-          )
-    """)
-    return result.rowcount
+    rows = db.execute("""
+        SELECT child.project, parent.project, parent.git_root, child.source_id
+        FROM _raw_sources child
+        JOIN _edges_delegations d ON d.child_session_id = child.source_id
+        JOIN _raw_sources parent
+          ON COALESCE(d.parent_source_id, substr(d.chunk_id, 1, 36)) = parent.source_id
+        WHERE child.git_root IS NULL
+          AND parent.project IS NOT NULL AND parent.project != ''
+    """).fetchall()
+    found = {source_id: (project, root, source_id) for old, project, root, source_id in rows
+             if root is not None or old != project}
+    return _write(db, list(found.values()), only_unknown=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

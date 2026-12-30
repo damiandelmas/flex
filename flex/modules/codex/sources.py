@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import dataclass
 import sys
 from pathlib import Path
@@ -27,10 +26,6 @@ class CodexSource:
         return self.sessions_dir.is_dir()
 
 
-def flex_config_path() -> Path:
-    return Path(os.environ.get("FLEX_HOME", Path.home() / ".flex")) / "config.json"
-
-
 def _default_sessions_dir() -> Path:
     return Path.home() / ".codex" / "sessions"
 
@@ -38,31 +33,6 @@ def _default_sessions_dir() -> Path:
 def _read_meta(conn, key: str) -> str | None:
     row = conn.execute("SELECT value FROM _meta WHERE key = ?", (key,)).fetchone()
     return str(row[0]) if row and row[0] else None
-
-
-def _entries_from_json(raw: str | None) -> list:
-    if not raw:
-        return []
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    return value if isinstance(value, list) else [value]
-
-
-def _config_entries() -> list:
-    path = flex_config_path()
-    if not path.exists():
-        return []
-    try:
-        config = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    codex = config.get("codex") if isinstance(config, dict) else {}
-    if not isinstance(codex, dict):
-        return []
-    entries = codex.get("extra_sources") or []
-    return entries if isinstance(entries, list) else [entries]
 
 
 def _source_from_entry(entry, *, source_kind: str, source_field: str, source_order: int) -> CodexSource | None:
@@ -120,22 +90,12 @@ def resolve_sources(conn) -> list[CodexSource]:
     )
     order += 1
 
-    for entry in _entries_from_json(_read_meta(conn, "codex_extra_sources")):
-        source = _source_from_entry(
-            entry,
-            source_kind="explicit",
-            source_field="_meta.codex_extra_sources",
-            source_order=order,
-        )
-        if source:
-            sources.append(source)
-        order += 1
-
-    for entry in _config_entries():
+    from flex import settings
+    for entry in settings.get("codex_homes", "codex"):
         source = _source_from_entry(
             entry,
             source_kind="config",
-            source_field="config.codex.extra_sources",
+            source_field="settings.codex_homes",
             source_order=order,
         )
         if source:

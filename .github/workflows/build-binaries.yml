@@ -1,0 +1,159 @@
+name: Build for each computer
+
+# From the source, on each kind of computer: build the parts, install, read a history and search it. It publishes nothing.
+on:
+  push:
+    branches: ["builds/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  computer:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # A push that says [no-mac] leaves the Mac out.
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[no-mac]') && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["macos-15","ubuntu-24.04","ubuntu-24.04-arm"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: flexsql/models
+          key: nomic-f32-ed3a84b570c5513b
+
+      - name: Fetch the embedding model
+        run: |
+          mkdir -p flexsql/models
+          cd flexsql/models
+          f=nomic-embed-text-v1.5.f32.gguf
+          [ -f "$f" ] || curl -fsSL --retry 3 -o "$f" https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/$f
+          echo "ed3a84b570c5513bfd6bfe0ed4cdc8d5a5de5c6b5029fbbc2822d59fc893c1f8  $f" | shasum -a 256 -c
+
+      - name: Build and fetch the parts
+        run: python3 flexsql/extensions/build-parts.py
+
+      - name: Install flex
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install -q -e .
+
+      - name: Write and search
+        run: venv/bin/python flexsql/tests/platform_smoke.py
+
+      - name: The flex tool's rule
+        run: venv/bin/python flexsql/tests/tool_rule.py
+
+      - name: flex init on a new history
+        run: |
+          python3 flexsql/tests/sample_sessions.py
+          venv/bin/flex init --module claude-code < /dev/null 2>&1 | tr '\r' '\n' | grep -vE '^[[:space:]]*$|downloading' | tail -40
+
+      - name: Wait for the vectors and for the copier to take them
+        run: |
+          export PATH="$PWD/venv/bin:$PATH"
+          for i in $(seq 1 30); do
+            left=$(flex sql claude_code "SELECT CASE count(*) WHEN 0 THEN 'all' ELSE sum(embedding IS NULL) END FROM _raw_chunks" 2>/dev/null | tail -1)
+            echo "after ${i}0 s: $left rows without a vector"; [ "$left" = 0 ] && break; sleep 10
+          done
+          sleep 15
+          flex sql claude_code "SELECT key, value FROM _meta WHERE key LIKE 'vec:%'"
+          flexsql/bin/qdrant --version; curl -s -m 5 http://127.0.0.1:7341/collections || echo "no Qdrant"
+          echo; tail -5 ~/.flex/logs/flex-qdrant-copy.log 2>/dev/null || journalctl --user -u flex-qdrant-copy -n 5 --no-pager || true
+
+      - name: Search what was read
+        env:
+          FLEXSQL_VECTOR_TRACE: ${{ runner.temp }}/trace.jsonl
+        run: |
+          export PATH="$PWD/venv/bin:$PATH"
+          fail=0
+          ask() { echo "== $1"; out=$(flex sql claude_code "$2" 2>&1) || echo "exit $?"; echo "$out" | head -c 700; echo; echo "$out" | grep -q "$3" || { echo "MISSING $3"; fail=1; }; }
+          ask words "SELECT t.session_id, t.content FROM keyword('gift card') k JOIN transcript t ON t.id=k.id LIMIT 3" rounded
+          ask meaning "SELECT t.content FROM vec_ops('similar:the backup job was broken pool:3') v JOIN transcript t ON t.id=v.id" backup
+          grep -q '"note": "served"' "$FLEXSQL_VECTOR_TRACE" && echo "searched through Qdrant" || { echo "MISSING Qdrant"; cat "$FLEXSQL_VECTOR_TRACE" 2>/dev/null; fail=1; }
+          ask orient "@orient" transcript
+          flex status || true
+          flex health || true
+          launchctl list 2>/dev/null | grep -i flex || systemctl --user list-units "flex*" --no-pager || true
+          exit $fail
+
+  windows:
+    name: windows
+    if: contains(github.event.head_commit.message, '[no-windows]') == false
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: flexsql/models
+          key: nomic-f32-ed3a84b570c5513b
+          enableCrossOsArchive: true
+
+      - name: Fetch the embedding model
+        run: |
+          mkdir -p flexsql/models
+          cd flexsql/models
+          f=nomic-embed-text-v1.5.f32.gguf
+          [ -f "$f" ] || curl -fsSL --retry 3 -o "$f" https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/$f
+          echo "ed3a84b570c5513bfd6bfe0ed4cdc8d5a5de5c6b5029fbbc2822d59fc893c1f8  $f" | sha256sum -c
+
+      - name: Build and fetch the parts
+        run: python flexsql/extensions/build-parts.py
+
+      - name: Install flex
+        run: |
+          python -m venv venv
+          venv/Scripts/python -m pip install -q -e .
+
+      - name: Write and search
+        run: venv/Scripts/python flexsql/tests/platform_smoke.py
+
+      - name: The flex tool's rule
+        run: venv/Scripts/python flexsql/tests/tool_rule.py
+
+      - name: flex init on a new history
+        run: |
+          python flexsql/tests/sample_sessions.py
+          venv/Scripts/flex init --module claude-code < /dev/null 2>&1 | tr '\r' '\n' | grep -vE '^[[:space:]]*$|downloading' | tail -60
+
+      - name: Search what was read
+        env:
+          FLEXSQL_VECTOR_TRACE: ${{ runner.temp }}\trace.jsonl
+        run: |
+          fail=0
+          ask() { echo "== $1"; out=$(venv/Scripts/flex sql claude_code "$2" 2>&1) || echo "exit $?"; echo "$out" | head -c 700; echo; echo "$out" | grep -q "$3" || { echo "MISSING $3"; fail=1; }; }
+          for i in $(seq 1 18); do
+            left=$(venv/Scripts/flex sql claude_code "SELECT CASE count(*) WHEN 0 THEN 'all' ELSE sum(embedding IS NULL) END FROM _raw_chunks" 2>/dev/null | tail -1 | tr -d '\r')
+            echo "after ${i}0 s: $left rows without a vector"; [ "$left" = 0 ] && break; sleep 10
+          done
+          ls -l ~/.flex ~/.flex/logs
+          for f in ~/.flex/logs/*.log; do echo "== log $f"; tail -15 "$f"; done
+          ask words "SELECT t.content FROM keyword('gift card') k JOIN transcript t ON t.id=k.id LIMIT 3" rounded
+          ask "rows without a vector" "SELECT count(*) AS n FROM _raw_chunks WHERE embedding IS NULL" 0
+          ask meaning "SELECT t.content FROM vec_ops('similar:the backup job was broken pool:3') v JOIN transcript t ON t.id=v.id" backup
+          grep -q '"note": "served"' "$FLEXSQL_VECTOR_TRACE" && echo "searched through Qdrant" || { echo "MISSING Qdrant"; cat "$FLEXSQL_VECTOR_TRACE" 2>/dev/null; curl -s -m 5 http://127.0.0.1:7341/collections; tail -20 ~/.flex/logs/qdrant*.log; fail=1; }
+          ask orient "@orient" transcript
+          venv/Scripts/flex status || echo "status exit $?"
+          venv/Scripts/flex health || echo "health exit $?"
+          exit $fail

@@ -27,15 +27,6 @@ ORCHESTRATOR_THRESHOLD = 5
 # File graph: skip files touched by too many sessions (noise like .gitignore)
 MAX_SESSIONS_PER_FILE = 200
 
-# Infrastructure paths — built-in + user-configured via ~/.flex/config.json
-# These carry no project signal — they pollute project attribution votes,
-# file co-edit graphs, and source embedding pooling.
-try:
-    from flex.modules.claude_code.compile.scope import get_all_skip_path_patterns
-    INFRA_PATH_PATTERNS = get_all_skip_path_patterns()
-except ImportError:
-    INFRA_PATH_PATTERNS = ['/.claude/hooks/']
-
 # Repo-level equivalents for _enrich_repo_identity.repo_path comparisons.
 # No trailing slash — repo paths are directory roots.
 INFRA_REPO_PATH_PATTERNS = [
@@ -61,8 +52,10 @@ def infra_file_exclude_sql(col='t.target_file'):
         WHERE rs.git_root IS NULL
           AND {infra_file_exclude_sql()}
     """
-    clauses = [f"{col} NOT LIKE '%{p}%'" for p in INFRA_PATH_PATTERNS]
-    return ' AND '.join(clauses)
+    from flex.modules.claude_code.compile.scope import skip_path_parts
+    # A plain match, as the views make it: LIKE takes no regular expressions.
+    quoted = [part.replace("'", "''") for part in skip_path_parts()]
+    return ' AND '.join(f"instr({col}, '{part}') = 0" for part in quoted)
 
 
 def session_filter_sql():

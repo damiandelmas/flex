@@ -33,19 +33,17 @@ from flex.sdk import link
 
 GRAPH_REFRESH_THRESHOLD = 20
 
-# The IngestProfile seam — same classification authority the batch pipeline uses,
+# Same classification authority the batch pipeline uses,
 # so incremental and batch typing agree (frontmatter override + sidecar + grammar).
 _PROFILE = docpac_profile()
 SCAN_SKIP_FOLDERS = {'buffer', '_raw', '_stale', 'cache', '__pycache__', '.git'}
 
 # Directories the reconciliation walk never descends into. The walk cost — not
-# the corpus — dominates the scan (a .git tree is 90%+ of the traversal of a
-# large-corpus pass: 682ms→43ms once pruned). Pruning at TRAVERSAL (os.walk +
-# dirnames filter) instead of post-filtering rglob results is the CPU win, and
-# for the SCAN_SKIP_FOLDERS members it is behaviour-identical (a file under one
-# was already dropped by _in_skip_folder — now it is simply never walked). The
-# added dep/build dirs are new prunes (their .md are dependency noise, not
-# corpus); parity-verified on the golden corpora.
+# the corpus — dominates the scan (a .git tree can be most of the traversal).
+# Pruning at TRAVERSAL (os.walk + dirnames filter) instead of post-filtering
+# rglob results is the CPU win; for the SCAN_SKIP_FOLDERS members the result is
+# the same (a file under one is dropped by _in_skip_folder anyway). The dep/build
+# dirs are pruned because their .md are dependency noise, not corpus.
 WALK_PRUNE_DIRS = SCAN_SKIP_FOLDERS | {
     'node_modules', 'venv', '.venv', '.mypy_cache', '.pytest_cache',
     'dist', 'build', '.next',
@@ -346,11 +344,10 @@ def _delete_source_rows(conn, source_id: str, drop_source: bool = False) -> bool
     if drop_source:
         conn.execute("DELETE FROM _raw_sources WHERE source_id = ?", (source_id,))
         # Identity edge is source_id-keyed; prune it with the source or a vanished
-        # file leaks an orphaned _edges_fs_identity row (docpac now mints identity
-        # via _mint_file_identity — parallel to the code-path leak the live delete
-        # co-verify caught). Only on drop_source: the re-insert path (drop_source=
-        # False) re-mints idempotently, so we leave identity there — and never risk
-        # a transient-mint-failure window deleting it without a re-stamp.
+        # file leaks an orphaned _edges_fs_identity row. Only on drop_source: the
+        # re-insert path (drop_source=False) re-mints idempotently, so we leave identity
+        # there — and never risk a transient-mint-failure window deleting it without a
+        # re-stamp.
         try:
             conn.execute("DELETE FROM _edges_fs_identity WHERE source_id = ?", (source_id,))
         except sqlite3.OperationalError:
@@ -432,16 +429,13 @@ def _in_skip_folder(path: Path) -> bool:
 def _resolve_cell_embed_fn(conn: sqlite3.Connection, fallback=None):
     """Resolve the doc-embedder for THIS cell from its `vec:model` _meta tag.
 
-    The watch-scan drain into index_file
-    used to be handed ONE shared MiniLM `encode_fn` for every watched cell,
-    regardless of that cell's own tag — so a nomic-v1.5-tagged cell's live
-    incremental chunks would get embedded with MiniLM-128 into the Nomic
-    column (silent cross-space corruption).
+    One shared encode_fn across watched cells would ignore each cell's own tag:
+    a nomic-v1.5-tagged cell's incremental chunks would be embedded with
+    MiniLM-128 into the Nomic column (silent cross-space corruption).
 
-    minilm/untagged cells are left COMPLETELY untouched — `fallback` (the
-    caller's shared encode_fn) is returned as-is, byte-identical to the
-    pre-existing behavior (this also keeps every call site free to pass a
-    test double for the untagged path, exactly as before). Only a
+    minilm/untagged cells are left alone — `fallback` (the caller's shared
+    encode_fn) is returned as-is (this also keeps every call site free to pass a
+    test double for the untagged path). Only a
     non-default tag triggers resolution,
     mirroring flex.compile.embed._resolve_ingest_target (the batch embed_new
     path, which is also tag-aware) so the two ingest paths never
@@ -477,9 +471,9 @@ def _embed_texts(texts: list[str], embed_fn) -> list[bytes | None]:
         return [None] * len(texts)
 
 
-# Canonical identity edge table — IDENTICAL DDL to instant/install.py + soma's
-# backfill (identity-seam G0: _edges_fs_identity is the schema every engine
-# converges on, the view-join target, NOT docpac's _raw_sources.file_uuid).
+# Canonical identity edge table — IDENTICAL DDL to soma's backfill
+# (_edges_fs_identity is the schema every engine converges on, the view-join
+# target, NOT docpac's _raw_sources.file_uuid).
 _FS_IDENTITY_DDL = """
 CREATE TABLE IF NOT EXISTS _edges_fs_identity (
     source_id TEXT PRIMARY KEY,
@@ -490,14 +484,13 @@ CREATE TABLE IF NOT EXISTS _edges_fs_identity (
 
 def _mint_file_identity(conn: sqlite3.Connection, source_id: str, file_path: str) -> bool:
     """Mint (or resolve) this file's SOMA uuid and stamp _edges_fs_identity — the
-    canonical identity spine (identity-seam G0, contract handed by flex:engine:soma
-    2026-07-07). SOMA is the SOLE minting authority: no deterministic/frontmatter
-    id ever populates this edge (those may still ride _raw_sources as a hint).
+    canonical identity spine. SOMA is the SOLE minting authority: no
+    deterministic/frontmatter id ever populates this edge (those may still ride
+    _raw_sources as a hint).
 
-    Never raises — identity must never fail a compile (instant's discipline,
-    install.py:714-724). Idempotent: assign_batch resolves an existing path to its
-    existing uuid, so a re-index leaves file_uuid byte-identical (the directional-
-    parity contract). Returns True iff a uuid was stamped.
+    Never raises — identity must never fail a compile. Idempotent: assign_batch
+    resolves an existing path to its existing uuid, so a re-index leaves file_uuid
+    byte-identical. Returns True iff a uuid was stamped.
     """
     try:
         from flex.modules.identity import get_instance
@@ -525,12 +518,12 @@ def cell_is_no_embed(conn: sqlite3.Connection) -> bool:
     """PUBLIC: True if this cell self-declares embed-off (_meta.embed='false').
 
     The single-source parser for the canonical `_meta.embed` signal — the ONE flag
-    every embed-off consumer keys on (index_file skip, runtime's VectorCache
-    warm-skip, interface's @orient re-stamp). Embed-off = the row is present AND its
-    value is falsey ({false,0,off,no}); absent/true = embed-on. Lives in _meta, so it
-    survives regen. Import this rather than re-parsing so the semantics stay single-
-    sourced. A no-embed cell = instant's structural surface (FTS + node tree +
-    declared edges) with docpac's incremental refresh; no vectors, no similarity."""
+    every embed-off consumer keys on (index_file skip, VectorCache warm-skip,
+    @orient re-stamp). Embed-off = the row is present AND its value is falsey
+    ({false,0,off,no}); absent/true = embed-on. Lives in _meta, so it survives
+    regen. Import this rather than re-parsing so the semantics stay single-
+    sourced. A no-embed cell has FTS + node tree + declared edges and incremental
+    refresh; no vectors, no similarity."""
     try:
         row = conn.execute("SELECT value FROM _meta WHERE key='embed'").fetchone()
         return bool(row) and str(row[0]).lower() in ('false', '0', 'off', 'no')
@@ -558,8 +551,8 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
     corpus_root comes from the cell's registry row; falls back to a
     registry lookup — never inferred from directory names.
 
-    `embed_fn` is the CALLER's shared encode_fn (historically MiniLM) — it is
-    now only a fallback. The actual embedder is resolved per-cell from THIS
+    `embed_fn` is the CALLER's shared encode_fn (MiniLM) — it is
+    only a fallback. The actual embedder is resolved per-cell from THIS
     cell's `vec:model` _meta tag via `_resolve_cell_embed_fn` (same 2-way
     resolver embed_new's batch path uses), so a nomic-v1.5-tagged cell's
     incremental chunks are never silently embedded with MiniLM.
@@ -606,7 +599,7 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
         if row and row[0] == content_hash:
             return False
     except sqlite3.OperationalError:
-        # Older cells predate the column; add it (commits with the upsert)
+        # Older cells lack the column; add it (commits with the upsert)
         conn.execute("ALTER TABLE _raw_sources ADD COLUMN content_hash TEXT")
         row = None
     existing_file_date = row[1] if row else None
@@ -614,9 +607,7 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
     frontmatter, body = extract_frontmatter(content)
 
     # Unify typing with the batch pipeline: sidecar (_flex_types.json) +
-    # frontmatter doc_type override + grammar, all via the docpac profile. This
-    # is the S5 fix — the incremental path previously skipped both the sidecar
-    # and the frontmatter override, diverging from batch.
+    # frontmatter doc_type override + grammar, all via the docpac profile.
     uuid_keyed, path_keyed = load_sidecar(str(context_root))
     get_uuid, _ = _make_file_uuid_resolver(
         'deterministic', needs_soma_identity=bool(uuid_keyed))
@@ -625,7 +616,7 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
 
     # Declarative split strategy (profile-as-data): resolve_chunker picks the split
     # from cfg['chunking'] + the .flexchunk.json cascade; no chunking block →
-    # heading@split_level = today (parity). Adapt dicts → the loop's tuple shape.
+    # heading@split_level. Adapt dicts → the loop's tuple shape.
     from flex.compile.chunk_config import resolve_chunker
     _coord = tuple((src['doc_type'] or '').split('.', 1))
     _nodes = resolve_chunker(_coord, str(Path(file_path).parent), file_path,
@@ -688,8 +679,8 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
         """, (source_id, fdate, src['temporal'], src['doc_type'], src['title'],
               file_path, src['type'], src['status'], src['keywords'], content_hash))
 
-    # --- SOMA file identity (canonical spine; G0-identity, same txn as the source
-    # upsert so a mid-write crash can't leave a source without an identity attempt) ---
+    # --- SOMA file identity (canonical spine; same txn as the source upsert so a
+    # mid-write crash can't leave a source without an identity attempt) ---
     _mint_file_identity(conn, source_id, file_path)
 
     # --- Insert chunks + edges + types ---
@@ -729,10 +720,9 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
         chunk_depths.append((chunk_id, section[3] if len(section) > 3 else 0))
 
     # --- Heading hierarchy → _edges_tree (parent_slots; matches compile_vault) ---
-    # Migrate pre-0.50 cells forward: _edges_tree was only ever created at build
-    # time, so a cell built before it existed has no such table and link()'s
-    # unguarded INSERT would raise, half-indexing this file. CREATE IF NOT EXISTS
-    # is transactional (no premature commit) and idempotent.
+    # Migrate older cells forward: a cell without _edges_tree would make link()'s
+    # unguarded INSERT raise, half-indexing this file. CREATE IF NOT EXISTS is
+    # transactional (no premature commit) and idempotent.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS _edges_tree (
             id TEXT NOT NULL, parent_id TEXT, branch_at TEXT,
@@ -742,9 +732,9 @@ def index_file(conn: sqlite3.Connection, file_path: str, embed_fn,
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tree_parent ON _edges_tree(parent_id)")
     if len(chunk_depths) > 1:
         # parent_slots must span the DEEPEST heading, not a fixed 6. Verbatim
-        # content (e.g. recall session transcripts) carries headings past H6 —
-        # seen to depth 15 (`###############`) — and a fixed [None]*6 IndexErrors
-        # on `parent_slots[depth-1]`, dropping the WHOLE file (content loss).
+        # content (e.g. session transcripts) carries headings past H6, and a fixed
+        # [None]*6 IndexErrors on `parent_slots[depth-1]`, dropping the WHOLE file
+        # (content loss).
         n_slots = max(6, max((d for _, d in chunk_depths if d > 0), default=0))
         parent_slots = [None] * n_slots
         for cid, depth in chunk_depths:
@@ -829,7 +819,7 @@ def register_context_dir(context_dir, name: str = None) -> str | None:
     db.close()
 
     register_cell(cell_name, db_path, cell_type='docpac',
-                  description=f"Docpac context cell ({cell_name})",
+                  description=f"Docpac context database ({cell_name})",
                   corpus_path=str(cdir), lifecycle='watch',
                   watch_path=str(cdir), watch_pattern='**/*.md',
                   unlisted=True, active=True)
@@ -881,7 +871,7 @@ def _graph_stale(conn) -> bool:
 def _refresh_graph(cell_path: str, cell_name: str):
     """Rebuild similarity graph on a docpac cell (subprocess to avoid engine import coupling)."""
     import subprocess
-    # G4: an embed-off cell has no vectors, so it has no similarity edges to build.
+    # An embed-off cell has no vectors, so it has no similarity edges to build.
     # Skip the meditate pass entirely — its structural surface (FTS + node tree +
     # declared edges) is complete without a similarity graph. Defensive: even if a
     # scheduler calls this on a no-embed cell, it must never spawn the vector pass.
@@ -889,7 +879,7 @@ def _refresh_graph(cell_path: str, cell_name: str):
         _c = sqlite3.connect(cell_path, timeout=5)
         try:
             if _cell_is_no_embed(_c):
-                print(f"[docpac] graph refresh skipped on {cell_name}: embed-off cell", file=sys.stderr)
+                print(f"[docpac] graph refresh skipped on {cell_name}: embed-off database", file=sys.stderr)
                 return
         finally:
             _c.close()
@@ -914,9 +904,9 @@ def _ensure_docpac_views(conn) -> bool:
         "SELECT name FROM sqlite_master WHERE type='view'")}
     # Full-init produces FOUR views: {chunks, sources} (the base/default set, made by
     # meditate's regenerate_views(db) — views=None default) + {sections, documents}
-    # (the curated docpac set, init.py:609). The drain skips meditate, so a healed
-    # cell needs BOTH. Guard on all four — a cell with only sections/documents (the
-    # earlier incomplete heal / runtime's interim step) is NOT complete.
+    # (the curated docpac set, sections/documents). The drain skips meditate, so a
+    # healed cell needs BOTH. Guard on all four — a cell with only
+    # sections/documents is NOT complete.
     if {'chunks', 'sources', 'sections', 'documents'} <= views:
         return False
     from flex.views import install_views, regenerate_views
@@ -942,8 +932,8 @@ def scan_docpac_cells(embed_fn, size_cache: dict, deadline: float | None = None,
         size_cache: Mutable dict {cache_key: ``size:mtime_ns``}. Persisted in memory
                     across ticks. Empty dict triggers full initial scan.
         deadline: Wall-clock (time.time()) after which the per-file loop stops and
-                  returns. None = unbounded (the pre-0.52 behavior; still used by
-                  one-shot callers). The per-cell `limit` bounds file COUNT, which
+                  returns. None = unbounded (used by one-shot
+                  callers). The per-cell `limit` bounds file COUNT, which
                   does not bound TIME because index_file embeds inline and per-file
                   cost varies by orders of magnitude. The drain is serial within a
                   tick, so an unbounded scan starves every phase behind it.
@@ -988,11 +978,11 @@ def scan_docpac_cells(embed_fn, size_cache: dict, deadline: float | None = None,
             conn.close()
             continue
 
-        # Migrate pre-0.50 cells forward: SCHEMA_DDL is fully idempotent
+        # Migrate older cells forward: SCHEMA_DDL is fully idempotent
         # (every statement is IF NOT EXISTS), so this back-fills new tables like
         # _edges_tree that were only ever created at build time. Without it,
         # index_file()'s unguarded INSERT INTO _edges_tree raises "no such table"
-        # on any cell built before that table existed, half-indexing the file.
+        # on any cell without that table, half-indexing the file.
         # Gate on the actual missing table so we don't take SQLite's write lock on
         # every ~2s tick (a no-op executescript still blocks for busy_timeout and
         # can raise "database is locked" against a concurrent write txn).
@@ -1050,13 +1040,11 @@ def scan_docpac_cells(embed_fn, size_cache: dict, deadline: float | None = None,
         cell_complete = discovery_complete and len(batch) >= len(candidates)
         for path_key, payload in batch:
             # A COUNT bound is not a TIME bound. `limit` caps files-per-cell, but
-            # index_file embeds inline and per-file cost varies ~100x (a 10-line
-            # note vs a 5000-line doc), so 200 files can be seconds or many minutes.
-            # This drain is serial inside a single tick, so an unbounded-in-time
-            # scan starves every phase after it — that is how a blocked tick froze
-            # every cell on this box for three days. Stop at the deadline; the
-            # fair_batch cursor is durable, so the remainder resumes next tick with
-            # no lost work and no starved cell.
+            # index_file embeds inline and per-file cost varies widely, so a batch of files
+            # can take seconds or many minutes. This drain is serial inside a single tick,
+            # so an unbounded-in-time scan starves every phase after it. Stop at the
+            # deadline; the fair_batch cursor is durable, so the remainder resumes next tick
+            # with no lost work and no starved cell.
             if deadline is not None and time.time() >= deadline:
                 stats['deadline_hit'] = stats.get('deadline_hit', 0) + 1
                 cell_complete = False

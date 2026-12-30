@@ -1,20 +1,19 @@
 """
-IngestProfile — the seam object for the one markdown ingestion pipeline.
+IngestProfile — the one point of variation in the markdown ingestion pipeline.
 
 A profile carries *how to label* (classify) and *which types table*, plus the
 per-flavor hooks (boundary frame-reset, sidecar). It is pure declaration +
-callables: no DB handle, no embedding, no pipeline internals (substrate
-guardrail #1 — the profile/resolver is the knob, the pipeline is fixed).
+callables: no DB handle, no embedding, no pipeline internals (the
+profile/resolver is the knob, the pipeline is fixed).
 
 Three flavors of one pipeline:
-  - markdown_profile()  default; today's compile_vault behavior (no-op seam).
+  - markdown_profile()  default; plain compile_vault behavior (no-op).
   - obsidian_profile()  markdown + wikilinks/dataview/vault-exclude.
   - docpac_profile()    temporal/doc_type spine, boundary frame-reset, sidecar.
 
 docpac_profile() lazy-imports the docpac classify/parse modules inside the
 factory body so the PUBLIC markdown module stays importable without docpac
-present (markdown/obsidian factories never touch docpac). compile_vault is wired
-to honor a profile in S3; this node only defines the contract + factories.
+present (markdown/obsidian factories never touch docpac).
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -106,7 +105,7 @@ def _markdown_stock():
 
 
 def markdown_profile() -> IngestProfile:
-    """The default — today's compile_vault behavior, no-op seam."""
+    """The default — plain compile_vault behavior, no-op."""
     views, presets = _markdown_stock()
     return IngestProfile(
         cell_type='markdown',
@@ -123,10 +122,8 @@ def markdown_profile() -> IngestProfile:
 def obsidian_profile() -> IngestProfile:
     """Markdown + wikilinks/dataview/vault-exclude. Same pipeline, vault flavor.
 
-    Differs from markdown only in cell_type today; the wikilink/dataview/heading
-    side-tables are carried by compile_vault's existing flavor steps, gated on
-    profile.cell_type in S3. Kept a distinct profile so the flag stops being
-    magic and becomes the knob.
+    Differs from markdown only in cell_type; the wikilink/dataview/heading
+    side-tables are carried by compile_vault's flavor steps.
     """
     base = markdown_profile()
     return IngestProfile(
@@ -159,7 +156,7 @@ def profile_name_for_cell(cell: dict) -> str:
 
 
 # ════════════════════════════════════════════════════════════════════
-# docpac — the temporal/doc_type flavor (parity-gated)
+# docpac — the temporal/doc_type flavor
 # ════════════════════════════════════════════════════════════════════
 
 _DOCPAC_SCHEMA = """\
@@ -177,7 +174,7 @@ def _docpac_classify_source(entry, frontmatter) -> dict:
     Applies the highest-priority frontmatter doc_type override (mutating entry
     so classify_chunk sees the merged temporal/doc_type), then merges
     frontmatter > sidecar (_meta) > defaults for the metric columns. Lifted
-    verbatim from docpac/init.py main() so parity holds.
+    from docpac/init.py main(); the two must match.
     """
     from flex.modules.docpac.compile.classify import derive_temporal
 
@@ -230,7 +227,7 @@ def docpac_profile() -> IngestProfile:
     """Temporal/doc_type spine: boundary frame-reset + `_flex_types.json` sidecar.
 
     Lazy-imports docpac so the public markdown module imports without docpac
-    present. Called only from docpac's own context until the physical merge (S6).
+    present. Called only from docpac's own context.
     """
     from flex.modules.docpac.compile.docpac import parse_docpac
     from flex.modules.docpac.compile.classify import apply_sidecar_overrides

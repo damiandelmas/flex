@@ -191,11 +191,10 @@ def _mtime_date(filepath: str) -> str | None:
 
 def backfill_file_dates(db, corpus_root: str = None):
     """Fill NULL/empty file_date from git creation date then mtime. Fill-only —
-    never overwrites an existing date. `corpus_root` is vestigial (kept for
+    never overwrites an existing date. `corpus_root` is unused (kept for
     call-compat): dates resolve per-row from source_path on disk via
     resolve_file_date, whose git step self-discovers an ancestor repo (e.g.
-    ~/notes) — the old `corpus_root/.git` gate wrongly skipped git for corpora
-    nested under an ancestor repo, which is why these cells stayed NULL."""
+    ~/notes), so a corpus nested under one still gets git dates."""
     from flex.modules.docpac.compile.docpac import resolve_file_date
     nulls = db.execute(
         "SELECT source_id, source_path FROM _raw_sources "
@@ -283,16 +282,16 @@ def _make_file_uuid_resolver(mode: str, needs_soma_identity: bool = False):
     return _resolve, 'soma'
 
 
-# Canonical identity edge — IDENTICAL DDL to index_file/instant/soma-backfill.
+# Canonical identity edge — IDENTICAL DDL to index_file/soma-backfill.
 _FS_IDENTITY_DDL = """
 CREATE TABLE IF NOT EXISTS _edges_fs_identity (
     source_id TEXT PRIMARY KEY,
     file_uuid TEXT
 );
 """
-# SOMA identity-applicability exclusions (soma contract: reuse verbatim, don't invent
-# a second list). Single-sourced from soma's IDENTITY_APPLICABILITY so BOTH mint paths
-# (batch init here + index_file in worker.py) exclude ephemeral corpora symmetrically.
+# SOMA identity-applicability exclusions. Single-sourced from soma's
+# IDENTITY_APPLICABILITY, not a second list, so BOTH mint paths (batch init here
+# + index_file in worker.py) exclude ephemeral corpora symmetrically.
 def _is_identity_excluded(path: str) -> bool:
     """True if `path` is under a SOMA exclude_paths prefix (ephemeral: /tmp, /var/tmp,
     /dev) — so fixture/test cells never pollute the shared ~/.soma authority."""
@@ -305,14 +304,13 @@ def _is_identity_excluded(path: str) -> bool:
 
 
 def _mint_batch_identity(db, entries) -> int:
-    """SOMA-mint _edges_fs_identity for the corpus in one batch (G0-identity; batch
-    parity with index_file's per-file _mint_file_identity, instant's assign_batch
-    pattern). ADDITIVE — SOMA is the sole minting authority for the canonical edge;
-    the _raw_sources.file_uuid hint (deterministic) is untouched, matching index_file.
-    Never raises — identity must never fail a compile (instant's discipline). Skips
-    ephemeral corpora (soma exclude_paths) so fixture/test cells don't pollute ~/.soma.
-    Only mints for sources actually inserted this build (no dangling edges). Returns
-    the count stamped."""
+    """SOMA-mint _edges_fs_identity for the corpus in one batch (batch parity with
+    index_file's per-file _mint_file_identity). ADDITIVE — SOMA is the sole minting
+    authority for the canonical edge; the _raw_sources.file_uuid hint
+    (deterministic) is untouched, matching index_file. Never raises — identity must
+    never fail a compile. Skips ephemeral corpora (soma exclude_paths) so
+    fixture/test cells don't pollute ~/.soma. Only mints for sources actually
+    inserted this build (no dangling edges). Returns the count stamped."""
     try:
         inserted = {r[0] for r in db.execute("SELECT source_id FROM _raw_sources")}
         pairs = []  # (resolved_path, source_id) for real, inserted, non-ephemeral files
@@ -340,15 +338,15 @@ def _mint_batch_identity(db, entries) -> int:
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Initialize a doc-pac chunk-atom cell')
+    parser = argparse.ArgumentParser(description='Initialize a doc-pac chunk-atom database')
     parser.add_argument('corpus', nargs='?', help='Root directory of the doc-pac corpus')
     parser.add_argument('--corpus', dest='corpus_flag', help=argparse.SUPPRESS)
-    parser.add_argument('--cell', default=None,
-                        help='Cell directory (auto-derived from corpus if omitted)')
+    parser.add_argument('--database', '--cell', dest='cell', metavar='DATABASE', default=None,
+                        help='Database directory (auto-derived from corpus if omitted)')
     parser.add_argument('--threshold', type=float, default=0.55,
                         help='Similarity threshold for graph building (default: 0.55)')
     parser.add_argument('--description', default=None,
-                        help='Cell description for _meta (auto-generated if omitted)')
+                        help='Database description for _meta (auto-generated if omitted)')
     parser.add_argument('--file-identity',
                         default=os.environ.get('FLEX_DOCPAC_FILE_IDENTITY', 'auto'),
                         choices=('auto', 'soma', 'deterministic'),
@@ -362,7 +360,7 @@ def main():
 
     corpus_root = os.path.abspath(corpus_input)
     cell_name = derive_cell_name(corpus_root)
-    print(f"Auto-derived cell name: {cell_name}")
+    print(f"Auto-derived database name: {cell_name}")
 
     if args.cell:
         db_path = os.path.expanduser(args.cell)
@@ -370,6 +368,11 @@ def main():
         # Check if cell already exists in registry — reuse its path
         existing = _registry_resolve(cell_name)
         if existing:
+            from flex.registry import get_cell_metadata
+            made_from = (get_cell_metadata(cell_name) or {}).get("corpus_path")
+            if not made_from or os.path.realpath(made_from) != os.path.realpath(corpus_root):
+                parser.error(f"a database called {cell_name} is already here and was not made from this folder; nothing was changed. "
+                             "Name another file with --database.")
             db_path = str(existing)
         else:
             # New cell: assign UUID, land in ~/.flex/cells/
@@ -383,7 +386,7 @@ def main():
     # 1. REMOVE OLD CELL IF EXISTS
     # ═════════════════════════════════════════════════
     if os.path.exists(db_path):
-        print(f"Removing existing cell at {db_path}...")
+        print(f"Removing existing database at {db_path}...")
         os.remove(db_path)
 
     # ═════════════════════════════════════════════════
@@ -426,7 +429,7 @@ def main():
     # ═════════════════════════════════════════════════
     source_count = 0
     chunk_count = 0
-    _docpac_prof = docpac_profile()  # the IngestProfile seam: classify authority
+    _docpac_prof = docpac_profile()  # classify authority
 
     for entry in indexable:
         filepath = Path(entry.path)
@@ -441,10 +444,10 @@ def main():
         # Extract frontmatter
         frontmatter, body = extract_frontmatter(content)
 
-        # Classification authority is the docpac profile (the IngestProfile
-        # seam). classify_source applies the frontmatter > sidecar > folder merge
-        # (mutating entry so classify_chunk sees the merged temporal/doc_type)
-        # and returns the _raw_sources typed columns.
+        # Classification authority is the docpac profile. classify_source applies
+        # the frontmatter > sidecar > folder merge (mutating entry so
+        # classify_chunk sees the merged temporal/doc_type) and returns the
+        # _raw_sources typed columns.
         src = _docpac_prof.classify_source(entry, frontmatter)
         # A filename-derived date is data, not merely display text. Reject
         # malformed/future tokens at the write boundary and leave a durable,
@@ -454,7 +457,7 @@ def main():
 
         # Declarative split strategy (profile-as-data): resolve_chunker picks the split
         # from context_cfg['chunking'] + the .flexchunk.json cascade; no chunking block
-        # → heading@split_level = today (parity). Adapt dicts → the loop's tuple shape.
+        # → heading@split_level. Adapt dicts → the loop's tuple shape.
         from flex.compile.chunk_config import resolve_chunker
         from pathlib import Path as _P
         _coord = tuple((src['doc_type'] or '').split('.', 1))
@@ -545,7 +548,7 @@ def main():
     db.commit()
     print(f"Indexed: {source_count} sources, {chunk_count} chunks")
 
-    # SOMA file identity (canonical G0 edge; batch parity with index_file). Additive:
+    # SOMA file identity (canonical edge; batch parity with index_file). Additive:
     # _raw_sources.file_uuid stays deterministic (the hint), _edges_fs_identity is the
     # SOMA-minted spine — so a batch-init cell carries the same identity edge an
     # index_file-built cell does. Best-effort; never fails a compile.
@@ -575,7 +578,7 @@ def main():
     # 6. POPULATE _meta
     # ═════════════════════════════════════════════════
     desc = args.description or (
-        f"Doc-pac cell from {os.path.basename(corpus_root)}. "
+        f"Doc-pac database from {os.path.basename(corpus_root)}. "
         f"~{source_count} docs, ~{chunk_count} chunks."
     )
     set_meta(db, 'description', desc)
@@ -673,7 +676,7 @@ def main():
         print("No graph built (no embeddings?)")
 
     # ═════════════════════════════════════════════════
-    # 10. _enrich_types: stopped writing heuristic values (Plan 9).
+    # 10. _enrich_types: no heuristic values are written.
     # AI queries doc_type + temporal directly via curated views.
     # Table kept as reserved slot for future semantic classification.
     # ═════════════════════════════════════════════════
@@ -689,7 +692,7 @@ def main():
     from flex.compile.flexpresets import install_flexpresets
     _fp = install_flexpresets(db, corpus_root, warn=lambda m: print(m))
     if _fp['installed']:
-        print(f"Installed {_fp['installed']} cell preset(s) from .flexpresets.json.")
+        print(f"Installed {_fp['installed']} database preset(s) from .flexpresets.json.")
     from flex.manage.install_presets import ensure_cell_presets
     ensure_cell_presets(db, 'docpac', corpus_root=corpus_root)
 
@@ -708,14 +711,14 @@ def main():
         unlisted=True,
         active=True,
     )
-    print(f"Registered in cell registry: {cell_name} (corpus={corpus_root})")
+    print(f"Registered in database registry: {cell_name} (corpus={corpus_root})")
 
     # ═════════════════════════════════════════════════
     # 13. DONE
     # ═════════════════════════════════════════════════
     elapsed = time.time() - t0
     print(f"\n{'='*50}")
-    print(f"Cell created in {elapsed:.1f}s")
+    print(f"Database created in {elapsed:.1f}s")
     print(f"  Sources: {source_count}")
     print(f"  Chunks:  {chunk_count}")
     print(f"  Path:    {db_path}")

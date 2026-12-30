@@ -20,7 +20,7 @@ from typing import Optional
 
 # Base URL is env-overridable so a caller can point at an access-controlled
 # registry instead of the public one. FLEX_R2_BASE_URL, when set, also
-# governs the URL push.py embeds in manifest entries — keep the two in sync.
+# governs the URL the publisher embeds in manifest entries — keep the two in sync.
 DEFAULT_BASE_URL = "https://hub.getflex.dev"
 BASE_URL = os.environ.get("FLEX_R2_BASE_URL", DEFAULT_BASE_URL)
 MANIFEST_URL = f"{BASE_URL}/manifest.json"
@@ -58,14 +58,12 @@ class CellEntry:
 
 # Baked trust root: base64 of raw 32-byte ed25519 PUBLIC key(s). A list so a
 # next key can be published alongside the current one and rotation needs no
-# flag-day. Populated at the owner-gated deploy step — keypair generation and
-# the first signed publish happen together, out of band; NO key is generated in
-# code. Empty on purpose: ships checksum-only. With no trusted key baked,
+# flag-day. Populated when a key pair is made for the first signed publish,
+# out of band; NO key is generated in code. Empty on purpose: ships checksum-only. With no trusted key baked,
 # signature verification is SKIPPED — checksum-only + one warning (see
 # _verify_manifest_signature). Signing activates when a trusted public key is
-# baked in — owner-gated, not yet done — at which point the same code enforces
-# fail-closed with no change. The matching private key is owner-held and never
-# ships in the wheel.
+# baked in, at which point the same code enforces fail-closed with no change.
+# The matching private key stays with the publisher and never ships in the wheel.
 _TRUSTED_PUBLIC_KEYS: list[str] = []
 
 
@@ -103,17 +101,16 @@ def _verify_manifest_signature(
     `raw` is the exact manifest.json bytes as fetched. The detached signature is
     base64(ed25519_sign(private_key, raw)), published as manifest.json.sig, and
     is verified against the baked public key(s) in _TRUSTED_PUBLIC_KEYS (the
-    trust root shipped in the wheel). The matching private key is owner-held and
-    never ships, so a valid signature can only come from the publisher —
-    asymmetric, unforgeable by a client (unlike the retired symmetric HMAC).
+    trust root shipped in the wheel). The matching private key stays with the
+    publisher and never ships, so a valid signature can only come from the publisher —
+    asymmetric, unforgeable by a client.
 
     Posture (ships checksum-only): if NO trusted key is baked, signature
     verification is SKIPPED with one stderr warning and the per-cell SHA-256
     checksum (download_cell) is the integrity guarantee. When a trusted key IS
     configured, a signature is fully required — a missing, malformed, or bad
     sig, or one matching no trusted key, each raise ManifestSignatureError and
-    abort (no cell bytes written). Baking the public key — owner-gated, not yet
-    done — activates enforcement with no code change. Verification depends on no
+    abort (no cell bytes written). Baking the public key activates enforcement with no code change. Verification depends on no
     local secret.
 
     The signature bytes are fetched over anonymous HTTP from sig_url by default.
@@ -127,7 +124,7 @@ def _verify_manifest_signature(
         # Ships checksum-only. With no baked trusted key we SKIP signature
         # verification and rely on the per-cell SHA-256 checksum (enforced in
         # download_cell) as the integrity guarantee, warning once. Baking the
-        # public-hub key — owner-gated, not yet done — makes this same path
+        # public-hub key makes this same path
         # enforce fail-closed with no code change. A signature is still fully
         # required whenever a key IS configured (the checks below).
         print(
@@ -281,7 +278,7 @@ def fetch_manifest(url: str = MANIFEST_URL) -> dict[str, CellEntry]:
                 source_count=info.get("source_count"),
             )
         except KeyError as e:
-            print(f"Warning: Skipping cell '{name}' — missing field {e}",
+            print(f"Warning: Skipping database '{name}' — missing field {e}",
                   file=sys.stderr)
 
     return cells
@@ -337,7 +334,7 @@ def download_cell(entry: CellEntry, dest_dir: Path) -> Path:
     safe_name = Path(entry.name).name  # strip any directory components
     if safe_name != entry.name or '..' in entry.name or '/' in entry.name:
         raise ManifestError(
-            f"Invalid cell name '{entry.name}' — path traversal not allowed"
+            f"Invalid database name '{entry.name}' — path traversal not allowed"
         )
 
     dest_dir.mkdir(parents=True, exist_ok=True)

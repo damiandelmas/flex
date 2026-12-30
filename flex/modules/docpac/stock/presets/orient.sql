@@ -1,5 +1,5 @@
 -- @name: orient
--- @description: Docpac/context cell orientation — schema, document surfaces, graph entry points, presets, and query examples
+-- @description: Docpac/context database orientation — schema, document surfaces, graph entry points, presets, and query examples
 -- @multi: true
 
 -- @query: now
@@ -22,8 +22,6 @@ SELECT 'embedded_sections', COUNT(*) FROM _raw_chunks WHERE embedding IS NOT NUL
 SELECT CASE
     WHEN lower(COALESCE((SELECT value FROM _meta WHERE key='embed'),'true')) IN ('false','0','off','no')
     THEN 'embed-off — structural surface (FTS5 + node tree + declared edges + identity); semantic scoring is unavailable'
-    WHEN EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
-    THEN 'embed-on — semantic + structural surface (llm_embed_generate + vec_distance_cosine + chunks_fts + views)'
     ELSE 'embed-on — semantic + structural surface (vec_ops + keyword() + views)'
 END AS embed_mode;
 
@@ -34,7 +32,7 @@ SELECT
   CASE m.name
     WHEN 'sections' THEN 'Primary reading surface. One row per markdown section/chunk; use for semantic, keyword, recent, and drilldown queries.'
     WHEN 'documents' THEN 'Document-level surface. One row per source doc; use for hubs, corpus shape, and document navigation.'
-    WHEN 'chunks' THEN 'Richer chunk-level compatibility surface; useful when a cell has extra source/type fields.'
+    WHEN 'chunks' THEN 'Richer chunk-level compatibility surface; useful when a database has extra source/type fields.'
     ELSE ''
   END AS note
 FROM sqlite_master m, pragma_table_info(m.name) p
@@ -49,14 +47,12 @@ ORDER BY
 -- cell carries no vectors, so vec_ops/similar/centroid/near_type are unavailable: the row
 -- is replaced by an explicit notice pointing at the structural surface. The
 -- predicate set ('false','0','off','no') matches cell_is_no_embed() verbatim.
--- Retrieval rows are also derived from the connection: the Flex engine (no sqlite-vec)
--- offers vec_ops/keyword(); a connection with sqlite-vec and sqlite-ai loaded offers llm_embed_generate/vec_distance_*. Both list chunks_fts.
+-- vec_ops() and keyword() are flexSQL's; the functions under them are listed when the connection has them.
 SELECT 'scoring' AS kind,
-       'vec' || '_ops(''similar:topic diverse pool:100'', ''SELECT id FROM sections'')' AS name,
+       'vec' || '_ops(''similar:topic diverse pool:100'')' AS name,
        'id, score' AS columns,
-       'Semantic retrieval over scoped section ids; use after FROM/JOIN.' AS note
+       'Semantic retrieval over section ids; use after FROM/JOIN. An optional second argument, a SELECT of ids, narrows the scope.' AS note
 WHERE lower(COALESCE((SELECT value FROM _meta WHERE key='embed'),'true')) NOT IN ('false','0','off','no')
-  AND NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
 UNION ALL
 SELECT 'scoring', 'llm_embed_generate', 'text -> float32[768]',
        'Embed a question in SQL: vec_slice(llm_embed_generate(''search_query: '' || :q), 0, 256). Compute once in a MATERIALIZED CTE.'
@@ -69,16 +65,15 @@ WHERE lower(COALESCE((SELECT value FROM _meta WHERE key='embed'),'true')) NOT IN
   AND EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
 UNION ALL
 SELECT 'scoring',
-       'UNAVAILABLE — no embeddings in this cell',
+       'UNAVAILABLE — no embeddings in this database',
        '(unavailable)',
-       'Embed-off cell: semantic scoring does not apply on either path. Use FTS5 (chunks_fts) + structural SQL + the node tree (_edges_tree) instead.'
+       'Embed-off database: semantic scoring does not apply on either path. Use FTS5 (chunks_fts) + structural SQL + the node tree (_edges_tree) instead.'
 WHERE lower(COALESCE((SELECT value FROM _meta WHERE key='embed'),'true')) IN ('false','0','off','no')
 UNION ALL
 SELECT 'table_function',
-       'key' || 'word(''term'', ''SELECT id FROM sections'')',
+       'key' || 'word(''term'')',
        'id, rank, snippet',
-       'FTS5 exact-term search over scoped section ids; snippets mark hits with >>>term<<< highlighting.'
-WHERE NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
+       'FTS5 exact-term search over section ids (optional second argument narrows the scope); snippets mark hits with >>>term<<< highlighting.'
 UNION ALL
 SELECT 'view', 'sections',
        'id, content, source_id, position, title, source_path, file_date, doc_type, temporal, facet, section_title, centrality, is_hub, is_bridge, community_id',
@@ -172,14 +167,12 @@ SELECT 'recent_section',
 UNION ALL
 -- Semantic examples are embed-on only; an embed-off cell has no vectors to score.
 SELECT 'semantic_sections',
-       'SELECT v.score, s.source_id, s.title, s.source_path, s.file_date, s.section_title, substr(s.content,1,1200) AS content FROM vec' || '_ops(''similar:YOUR TOPIC diverse pool:100'', ''SELECT id FROM sections'') v JOIN sections s ON s.id = v.id ORDER BY v.score DESC LIMIT 10'
+       'SELECT v.score, s.source_id, s.title, s.source_path, s.file_date, s.section_title, substr(s.content,1,1200) AS content FROM vec' || '_ops(''similar:YOUR TOPIC diverse pool:100'') v JOIN sections s ON s.id = v.id ORDER BY v.score DESC LIMIT 10'
 WHERE lower(COALESCE((SELECT value FROM _meta WHERE key='embed'),'true')) NOT IN ('false','0','off','no')
-  AND NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
 UNION ALL
 SELECT 'semantic_section',
        'SELECT v.score, s.source_id, s.title, s.source_path, s.file_date, s.doc_type, s.section_title, substr(s.content,1,1200) AS content FROM vec' || '_ops(''similar:YOUR TOPIC diverse pool:100'', ''SELECT id FROM sections WHERE section_title = ''''SECTION TITLE'''' '') v JOIN sections s ON s.id = v.id ORDER BY v.score DESC LIMIT 10'
 WHERE lower(COALESCE((SELECT value FROM _meta WHERE key='embed'),'true')) NOT IN ('false','0','off','no')
-  AND NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
 UNION ALL
 SELECT 'semantic_sections',
        'WITH q AS MATERIALIZED (SELECT vec_slice(llm_embed_generate(''search_query: '' || :q), 0, 256) AS v) SELECT 1 - vec_distance_cosine(vec_slice(c.embedding, 0, 256), q.v) AS score, s.source_id, s.title, s.source_path, s.file_date, s.section_title, substr(s.content,1,1200) AS content FROM q, _raw_chunks c JOIN sections s ON s.id = c.id WHERE c.embedding IS NOT NULL ORDER BY score DESC LIMIT 10'

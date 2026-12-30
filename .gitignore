@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Databases, models and keys are never committed
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.onnx
+*.onnx.data
+*.gguf
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+
+# Fetched or built for this computer
+*.so
+*.dylib
+*.dll
+flexsql/bin
+flexsql/models
+flexsql/parts.json
+flex-embed/target/
+
+# Editors and agents
+.claude/
+.codex
+.mcp.json
+.context/

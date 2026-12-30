@@ -94,188 +94,11 @@ def _refresh_loop(interval: int = 60):
         time.sleep(interval)
 
 
-def _module_watch_loop(interval: float = 60):
-    """Run one Registry-owned local reconciliation pass per interval.
-
-    The coordinator is the only scheduling owner. Provider refresh modules are
-    still isolated by :func:`flex.refresh.refresh_cell` when materialization is
-    required; no second ``flex.refresh --watches`` CLI process is created.
-    """
-    print(f"[flex-daemon] Module reconciliation: {interval:g}s", file=sys.stderr)
-    while True:
-        try:
-            from flex.refresh import run_due_watches
-            run_due_watches()
-        except Exception as e:
-            print(f"[watch] Error: {e}", file=sys.stderr)
-        time.sleep(interval)
-
-
-def _codex_structural_tick_loop(interval: float = 2.0) -> None:
-    """Publish growth in known active Codex rollouts independently of corpus work.
-
-    Discovery and deletion truth remain in the ordinary watcher/reconciliation
-    lanes. This loop follows already-receipted provider addresses only, so a
-    large repository or Markdown walk cannot delay live conversation text,
-    metadata, relationships, and FTS.
-    """
-    from flex.lifecycle import coordinator
-    from flex.modules.codex.compile.worker import scan_codex_cells
-
-    while True:
-        started = time.time()
-        try:
-            stats = coordinator(lambda *_a, **_k: None).active_append_pass(
-                lambda names: scan_codex_cells(
-                    deadline=started + max(1.0, interval),
-                    embed=False,
-                    discover=False,
-                    cell_names=names,
-                )
-            ) or {}
-            if stats.get("indexed", 0):
-                print(
-                    f"[flex-daemon] codex structural indexed={stats['indexed']}",
-                    file=sys.stderr,
-                )
-        except Exception as exc:
-            print(f"[flex-daemon] Codex structural tick error: {exc}", file=sys.stderr)
-        elapsed = time.time() - started
-        time.sleep(max(0.1, interval - elapsed))
-
-
-def _filesystem_debt_tick_loop(queue, interval: float = 0.5) -> None:
-    """Settle publication/delete debt independently of session workloads."""
-    from flex.modules.fs.compile.worker import drain_reconciliation_debt
-
-    while True:
-        started = time.monotonic()
-        try:
-            drain_reconciliation_debt(queue)
-        except Exception as exc:
-            print(f"[flex-daemon] Filesystem debt error: {exc}", file=sys.stderr)
-        elapsed = time.monotonic() - started
-        time.sleep(max(0.1, interval - elapsed))
-
-
-def _build_claude_watcher():
-    """Phase 1 composition: build the Claude Code filesystem observer.
-
-    Returns (queue, watcher, config). queue/watcher are None when events are
-    explicitly disabled (FLEX_WATCH_DISABLE), the Claude projects directory
-    doesn't exist yet, or the watchdog backend fails to start — daemon_loop()
-    falls back to its original every-tick polling behavior whenever queue is
-    None, so a watch failure here degrades latency, never correctness.
-    """
-    from flex.watch import WatchRegistration, InvalidationQueue, Watcher, load_watch_config
-
-    config = load_watch_config()
-    if config.disabled:
-        print("[flex-daemon] Filesystem events disabled via FLEX_WATCH_DISABLE — polling fallback",
-              file=sys.stderr)
-        return None, None, config
-
-    try:
-        from flex.modules.claude_code.compile.worker import CLAUDE_PROJECTS
-    except ImportError:
-        return None, None, config
-
-    if not CLAUDE_PROJECTS.exists():
-        print("[flex-daemon] Claude projects dir not found — filesystem events unavailable, polling fallback",
-              file=sys.stderr)
-        return None, None, config
-
-    registration = WatchRegistration(
-        cell_name='claude_code',
-        root=CLAUDE_PROJECTS,
-        pattern='**/*.jsonl',
-        recursive=True,
-    )
-    queue = InvalidationQueue(
-        quiet_window=config.quiet_window,
-        max_latency=config.max_latency,
-        max_size=config.queue_max,
-    )
-    watcher = Watcher(registration, queue)
-    if not watcher.start():
-        print(
-            f"[flex-daemon] Filesystem watcher failed to start ({watcher.last_error}) — polling fallback",
-            file=sys.stderr,
-        )
-        return None, None, config
-
-    print(f"[flex-daemon] Filesystem events enabled (backend={watcher.backend})", file=sys.stderr)
-    return queue, watcher, config
-
-
-def _build_local_watchers():
-    """Build one observer per declared local root, sharing one bounded queue."""
-    from flex.registry import list_cells
-    from flex.watch import (
-        InvalidationQueue, WatchRegistration, WatcherSet,
-        load_watch_config, registrations_for_cells,
-    )
-
-    config = load_watch_config()
-    if config.disabled:
-        return None, None, config
-    registrations = registrations_for_cells(list_cells())
-
-    # Claude's legacy registry row may not carry lifecycle/watch_path even though
-    # its source authority is known. Preserve that first-party registration while
-    # the registry metadata converges.
-    try:
-        from flex.modules.claude_code.compile.worker import CLAUDE_PROJECTS
-        root = CLAUDE_PROJECTS.resolve()
-        if root.is_dir() and not any(
-            r.cell_name == "claude_code" and r.root == root for r in registrations
-        ):
-            publication_count = sum(
-                1 for registration in registrations
-                if registration.reconcile_only
-            )
-            registrations.insert(publication_count, WatchRegistration(
-                "claude_code", root, "**/*.jsonl", recursive=True,
-            ))
-    except (ImportError, OSError):
-        pass
-
-    if not registrations:
-        print("[flex-daemon] No local watch roots — polling fallback", file=sys.stderr)
-        return None, None, config
-    queue = InvalidationQueue(
-        quiet_window=config.quiet_window,
-        max_latency=config.max_latency,
-        max_size=config.queue_max,
-    )
-    watchers = WatcherSet(registrations, queue)
-    # Recursive observer setup can take minutes across a large registry. Event
-    # callbacks may begin filling the shared queue as individual roots come
-    # online, while the worker immediately starts structural reconciliation and
-    # capture instead of waiting for the whole watch topology.
-    watchers.start_background()
-    print(
-        f"[flex-daemon] Filesystem event initialization started for "
-        f"{len(registrations)} roots",
-        file=sys.stderr,
-    )
-    return queue, watchers, config
-
-
 def _lifecycle_workers() -> int:
     """Child slots for the local lifecycle. A semantic job needs one slot free
-    beyond the rest, so with the former 4 a slow reconcile or two plus a burst
-    of events left embedding with no turn at all."""
+    beyond the rest: with only 4 a slow reconcile or two plus a burst of events
+    leaves embedding with no turn at all."""
     return max(2, int(os.environ.get("FLEX_LIFECYCLE_WORKERS", "6")))
-
-
-def _run_local_worker(*, interval, queue, watcher, reconcile_interval):
-    """Compatibility entrypoint; provider daemons are no longer schedulers."""
-    from flex.lifecycle_worker import LocalLifecycle
-    owner = LocalLifecycle(queue, reconcile_interval=reconcile_interval or 60,
-                           workers=_lifecycle_workers())
-    owner.watcher = watcher
-    owner.run(interval)
 
 
 def _main():
@@ -284,20 +107,20 @@ def _main():
     load_plugins()
 
     # Prevent duplicate daemon instances
-    import fcntl
     from pathlib import Path as _Path
+    from flex.portable import lock as _lock
     _lock_path = _Path(os.environ.get("FLEX_HOME", _Path.home() / ".flex")) / "daemon.lock"
     _lock_path.parent.mkdir(parents=True, exist_ok=True)
     _lock_fd = open(_lock_path, 'w')
     try:
-        fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock(_lock_fd)
     except BlockingIOError:
         print("[flex-daemon] Another instance is already running. Exiting.", file=sys.stderr)
         sys.exit(1)
 
     parser = argparse.ArgumentParser(description="Flex daemon — local capture/watch lifecycle")
     parser.add_argument("--interval", type=int, default=2,
-                        help="Local cell scan interval in seconds (default: 2)")
+                        help="Local database scan interval in seconds (default: 2)")
     parser.add_argument("--remote-interval", type=int, default=60,
                         help="Remote poll interval in seconds (default: 60)")
     parser.add_argument("--refresh-interval", type=int, default=1800,
@@ -342,8 +165,7 @@ def _main():
         quiet_window=config.quiet_window, max_latency=config.max_latency,
         max_size=config.queue_max,
     )
-    owner = LocalLifecycle(queue, reconcile_interval=config.reconcile_interval,
-                           workers=_lifecycle_workers())
+    owner = LocalLifecycle(queue, workers=_lifecycle_workers())
 
     def _shutdown(signum=None, frame=None):
         owner.stopping.set()

@@ -7,8 +7,8 @@ allowed-tools:
 
 # flex-sessions-pi
 
-Use the Pi coding-agent cell through the shared session query contract. Start
-with `cell="pi" query="@orient"`, then use the shared `@story`, `@digest`,
+Use the Pi coding-agent database through the shared session query contract. Start
+with `database="pi" query="@orient"`, then use the shared `@story`, `@digest`,
 `@file`, `@full`, `keyword()`, and `vec_ops()` surfaces.
 
 Pi-native tree entries remain in `_types_pi_entry`; header, active-leaf,

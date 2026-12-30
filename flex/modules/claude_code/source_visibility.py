@@ -15,12 +15,9 @@ import time
 from pathlib import Path
 from typing import Iterable
 
+from flex.retrieve.store_sql import HIDDEN_ROWS, Store
 
 VISIBILITY_TABLE = "_coding_agent_source_visibility"
-EXCLUDED_ROOT_KEYS = (
-    "coding_agent_excluded_session_roots",
-    "source_visibility_excluded_roots",
-)
 
 
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -53,42 +50,12 @@ def normalize_session_root(value: object) -> str | None:
     return posixpath.normpath(Path(text).as_posix())
 
 
-def _load_json_list(raw: str | None) -> list[object]:
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = [raw]
-    if isinstance(parsed, list):
-        return parsed
-    return [parsed]
-
-
 def excluded_session_roots(conn: sqlite3.Connection) -> list[str]:
-    roots: list[str] = []
-    seen: set[str] = set()
-    configured: list[object] = []
-    if _has_table(conn, "_meta"):
-        for key in EXCLUDED_ROOT_KEYS:
-            row = conn.execute("SELECT value FROM _meta WHERE key=?", (key,)).fetchone()
-            configured.extend(_load_json_list(row[0] if row else None))
-
-    # Installation policy belongs in the user config so rebuilt cells inherit it.
-    # Cell-local _meta remains a portable override for standalone cells/tests.
-    config_path = Path.home() / ".flex" / "config.json"
-    try:
-        scope = json.loads(config_path.read_text()).get("scope", {})
-        configured.extend(scope.get("exclude_session_roots", []))
-    except (OSError, json.JSONDecodeError, AttributeError, TypeError):
-        pass
-
-    for item in configured:
-        root = normalize_session_root(item)
-        if root and root not in seen:
-            seen.add(root)
-            roots.append(root)
-    return roots
+    """The folders whose sessions are hidden in this database: the setting's list
+    for all of flex and this database's own."""
+    from flex import settings
+    roots = (normalize_session_root(item) for item in settings.get("exclude_session_roots", settings.database_of(conn)))
+    return list(dict.fromkeys(root for root in roots if root))
 
 
 def _generation(roots: Iterable[str]) -> int:
@@ -114,6 +81,110 @@ def ensure_source_visibility_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_ca_source_visibility_visible
             ON {VISIBILITY_TABLE}(visible)
     """)
+
+
+def _shown(source: str) -> str:
+    return f"EXISTS (SELECT 1 FROM {VISIBILITY_TABLE} WHERE source_id = {source} AND visible = 1)"
+
+
+# Where nothing is hidden, a source without a row is not a hidden one; where something is, it is hidden until it has one.
+_POLICY = f"EXISTS (SELECT 1 FROM {VISIBILITY_TABLE} WHERE visible = 0)"
+
+
+def _keepers() -> dict[str, str]:
+    """The triggers that keep _hidden_chunks: a chunk stands in it when a source of it is not shown.
+
+    They are in the database, so they hold for every program that writes to it,
+    a statement written by hand among them. An OR clause of the statement that
+    fires a trigger would replace one in here, so a row is removed before it is
+    put in.
+    """
+    def judge(ids: str) -> str:
+        """Settle these chunks from the start."""
+        return (f"DELETE FROM {HIDDEN_ROWS} WHERE id IN ({ids}); "
+                f"INSERT INTO {HIDDEN_ROWS}(rid, id) SELECT c.rowid, c.id FROM _raw_chunks AS c WHERE c.id IN ({ids}) AND {_POLICY} "
+                f"AND EXISTS (SELECT 1 FROM _edges_source AS e WHERE e.chunk_id = c.id AND NOT {_shown('e.source_id')});")
+
+    def of(source: str) -> str:
+        return f"SELECT chunk_id FROM _edges_source WHERE source_id = {source}"
+
+    # The first source hidden, or the last one shown again, changes what a missing row means for all the others.
+    # That reads every source, so it has triggers of its own, which fire at no other time.
+    unnamed = f"SELECT e.chunk_id FROM _edges_source AS e WHERE e.source_id NOT IN (SELECT source_id FROM {VISIBILITY_TABLE})"
+    first = f"NEW.visible = 0 AND NOT EXISTS (SELECT 1 FROM {VISIBILITY_TABLE} WHERE visible = 0 AND source_id <> NEW.source_id)"
+    last = f"OLD.visible = 0 AND NOT {_POLICY}"
+    hide = (f"DELETE FROM {HIDDEN_ROWS} WHERE id IN ({unnamed}); "
+            f"INSERT INTO {HIDDEN_ROWS}(rid, id) SELECT c.rowid, c.id FROM _raw_chunks AS c WHERE c.id IN ({unnamed});")
+
+    # Nearly every new row belongs to a shown source, and costs one look at its row.
+    new_edge = f"{_POLICY} AND NOT {_shown('NEW.source_id')}"
+    held = lambda row: f"EXISTS (SELECT 1 FROM {HIDDEN_ROWS} WHERE id = {row}.chunk_id)"
+    return {
+        "hidden_by_edge_insert": f"AFTER INSERT ON _edges_source WHEN {new_edge} BEGIN {judge('NEW.chunk_id')} END",
+        "hidden_by_edge_update": f"AFTER UPDATE OF chunk_id, source_id ON _edges_source BEGIN {judge('OLD.chunk_id, NEW.chunk_id')} END",
+        "hidden_by_edge_delete": f"AFTER DELETE ON _edges_source WHEN {held('OLD')} BEGIN {judge('OLD.chunk_id')} END",
+        # A row put in the place of another can come without a word that the old one went.
+        "hidden_by_chunk_insert": f"AFTER INSERT ON _raw_chunks WHEN {_POLICY} AND EXISTS (SELECT 1 FROM _edges_source AS e "
+                                  f"WHERE e.chunk_id = NEW.id AND NOT {_shown('e.source_id')}) BEGIN {judge('NEW.id')} END",
+        "hidden_by_chunk_update": f"AFTER UPDATE OF id ON _raw_chunks BEGIN {judge('OLD.id, NEW.id')} END",
+        "hidden_by_chunk_delete": f"AFTER DELETE ON _raw_chunks BEGIN DELETE FROM {HIDDEN_ROWS} WHERE id = OLD.id; END",
+        "hidden_by_source_insert": f"AFTER INSERT ON {VISIBILITY_TABLE} BEGIN {judge(of('NEW.source_id'))} END",
+        # One put in the place of the last hidden source.
+        "hidden_by_last_insert": f"AFTER INSERT ON {VISIBILITY_TABLE} WHEN NOT {_POLICY} BEGIN DELETE FROM {HIDDEN_ROWS}; END",
+        "hidden_by_source_update": f"AFTER UPDATE OF source_id, visible ON {VISIBILITY_TABLE} "
+                                   "WHEN OLD.visible IS NOT NEW.visible OR OLD.source_id IS NOT NEW.source_id "
+                                   f"BEGIN {judge(of('OLD.source_id'))} {judge(of('NEW.source_id'))} END",
+        "hidden_by_source_delete": f"AFTER DELETE ON {VISIBILITY_TABLE} BEGIN {judge(of('OLD.source_id'))} END",
+        "hidden_by_first_insert": f"AFTER INSERT ON {VISIBILITY_TABLE} WHEN {first} BEGIN {hide} END",
+        "hidden_by_first_update": f"AFTER UPDATE OF source_id, visible ON {VISIBILITY_TABLE} WHEN {first} BEGIN {hide} END",
+        "hidden_by_last_update": f"AFTER UPDATE OF source_id, visible ON {VISIBILITY_TABLE} WHEN {last} BEGIN DELETE FROM {HIDDEN_ROWS}; END",
+        "hidden_by_last_delete": f"AFTER DELETE ON {VISIBILITY_TABLE} WHEN {last} BEGIN DELETE FROM {HIDDEN_ROWS}; END",
+    }
+
+
+def ensure_hidden_rows(conn: sqlite3.Connection) -> bool:
+    """Keep the rows of hidden sources ready, so that a search need not find them first.
+
+    The table, its triggers and its first content come in one transaction, so a
+    reader that sees them all can rely on them. True when they were made now.
+    """
+    if not all(_has_table(conn, name) for name in (VISIBILITY_TABLE, "_edges_source", "_raw_chunks")):
+        return False
+    want = {name: f"CREATE TRIGGER {name} {body}" for name, body in _keepers().items()}
+
+    def triggers():
+        return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'hidden_by_*'"))
+
+    def right():
+        # A database put back from a dump can number its rows anew.
+        return _has_table(conn, HIDDEN_ROWS) and triggers() == want and conn.execute(
+            f"SELECT 1 FROM {HIDDEN_ROWS} AS h WHERE h.rid IS NOT (SELECT c.rowid FROM _raw_chunks AS c WHERE c.id = h.id) LIMIT 1"
+        ).fetchone() is None
+
+    if right():
+        return False
+    owned = not conn.in_transaction
+    conn.execute("BEGIN IMMEDIATE" if owned else "SAVEPOINT hidden_rows")
+    try:
+        if right():                     # another process made it while this one waited
+            conn.execute("COMMIT" if owned else "RELEASE hidden_rows")
+            return False
+        for name in triggers():
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute(f"DROP TABLE IF EXISTS {HIDDEN_ROWS}")
+        conn.execute(f"CREATE TABLE {HIDDEN_ROWS} (rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)")
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        conn.execute(f"INSERT INTO {HIDDEN_ROWS}(rid, id) SELECT c.rowid, c.id FROM _raw_chunks AS c "
+                     f"WHERE c.id IN ({Store('', names, '_raw_chunks').hidden()})")
+        for sql in want.values():
+            conn.execute(sql)
+        conn.execute("COMMIT" if owned else "RELEASE hidden_rows")
+    except BaseException:
+        conn.execute("ROLLBACK" if owned else "ROLLBACK TO hidden_rows")
+        if not owned:
+            conn.execute("RELEASE hidden_rows")
+        raise
+    return True
 
 
 def _source_locators(
@@ -216,21 +287,29 @@ def refresh_source_visibility(conn: sqlite3.Connection) -> int:
         else:
             rows.append((source_id, 1, None, "config:default_visible", generation, now))
 
-    conn.executemany(
-        f"""
-        INSERT INTO {VISIBILITY_TABLE}
-            (source_id, visible, reason, basis, generation, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(source_id) DO UPDATE SET
-            visible=excluded.visible,
-            reason=excluded.reason,
-            basis=excluded.basis,
-            generation=excluded.generation,
-            updated_at=excluded.updated_at
-        """,
-        rows,
-    )
-    return len(rows)
+    # Write only what changed, which is mostly nothing: this runs with every
+    # install of the views, and new messages wait while every row is rewritten.
+    held = {row[0]: tuple(row[1:]) for row in conn.execute(
+        f"SELECT source_id, visible, reason, basis, generation FROM {VISIBILITY_TABLE}")}
+    evaluated, rows = len(rows), [row for row in rows if held.get(row[0]) != row[1:5]]
+
+    if rows:
+        conn.executemany(
+            f"""
+            INSERT INTO {VISIBILITY_TABLE}
+                (source_id, visible, reason, basis, generation, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                visible=excluded.visible,
+                reason=excluded.reason,
+                basis=excluded.basis,
+                generation=excluded.generation,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+    ensure_hidden_rows(conn)
+    return evaluated
 
 
 def refresh_source_visibility_for_source(
@@ -323,6 +402,9 @@ def hidden_ids(conn: sqlite3.Connection, table: str = "_raw_chunks") -> set[str]
             # discard an already-populated mask merely because refresh is barred.
             if not _has_table(conn, VISIBILITY_TABLE):
                 return None
+    # Where nothing is hidden the table may not be kept, and a source without a row is not a hidden one.
+    if conn.execute(f"SELECT 1 FROM {VISIBILITY_TABLE} WHERE visible = 0 LIMIT 1").fetchone() is None:
+        return set()
     if table == "_raw_sources":
         return {
             str(row[0])

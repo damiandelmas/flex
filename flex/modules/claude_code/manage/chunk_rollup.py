@@ -1,14 +1,12 @@
-"""Chunk-level enrichment rollup — precomputed 1:1 replacement for two
-aggregate subqueries that used to live inline in the ``chunks``/``messages``
-views.
+"""Chunk-level enrichment rollup — a precomputed 1:1 form of two aggregates
+the ``chunks``/``messages`` views need.
 
 The curated views need, per chunk: the JSON array of SOMA file UUIDs touched
 (``_edges_file_identity`` is 1:many per chunk) and the delegation edge, if
-any (``_edges_delegations`` is effectively 1:1 per chunk in practice). Both
-used to be computed with a ``GROUP BY chunk_id`` subquery inlined into the
-view. SQLite can't push a predicate into an aggregate subquery, so it
-materializes the *entire* edge table before returning even one row —
-13.6x slower on cells with a large ``_edges_delegations`` table.
+any (``_edges_delegations`` is effectively 1:1 per chunk in practice). As a
+``GROUP BY chunk_id`` subquery inlined into a view they are slow: SQLite
+can't push a predicate into an aggregate subquery, so it materializes the
+*entire* edge table before returning even one row.
 
 ``_enrich_chunk_rollup`` holds one row per chunk with the aggregate already
 computed, so the view can PK-probe it like every other 1:1 join.
@@ -55,10 +53,9 @@ BEGIN
 END
 """
 
-# The ``type``/``ext`` CASE expressions below MUST stay byte-identical to
-# the ones that used to live inline in chunks.sql (and that ext.sql/tests
-# diff against). fb = _types_file_body, tp = _types_message, t =
-# _edges_tool_ops. COALESCE(fb.target_file, t.target_file) is the "file"
+# The ``type``/``ext`` CASE expressions below define the two columns the views
+# show. fb = _types_file_body, tp = _types_message, t = _edges_tool_ops.
+# COALESCE(fb.target_file, t.target_file) is the "file"
 # column the view derives ext from — file-body sub-chunks win over tool-op
 # rows when both somehow join (they never do in practice: a chunk_id is
 # either a file-body sub-chunk or a tool-op chunk, never both).
@@ -106,19 +103,18 @@ def ensure_rollup_schema(db):
 def heal_missing_rollup_rows(db, batch_size: int = 5000) -> int:
     """Backfill rollup rows for chunks that don't have one — the exact
     invariant (LEFT JOIN ... WHERE cr.chunk_id IS NULL), never a count
-    comparison. A prior count-based staleness guard had a permanent
-    fencepost: orphaned _enrich_chunk_rollup rows (rollup rows whose chunk
+    comparison. Orphaned _enrich_chunk_rollup rows (rollup rows whose chunk
     was later deleted from _raw_chunks — harmless, expected, NOT an error)
-    made COUNT(rollup) and COUNT(chunks) diverge forever, so a count check
-    saw "stale" on every single call and paid for a full rebuild every
-    daemon cycle. This checks the actual invariant instead: does every row
-    in _raw_chunks have a matching row in _enrich_chunk_rollup? Rows on the
+    make COUNT(rollup) and COUNT(chunks) differ for good, so a count check
+    would see "stale" on every call and pay for a full rebuild every daemon
+    cycle. This checks the actual invariant instead: does every row in
+    _raw_chunks have a matching row in _enrich_chunk_rollup? Rows on the
     rollup side with no matching chunk (orphans) are invisible to this
     query and never trip it.
 
-    Returns the number of chunks healed (0 is the common case once the
-    AFTER INSERT trigger is in place — this exists for cells created or
-    bulk-loaded before the trigger existed).
+    Returns the number of chunks healed (0 is the common case with the
+    AFTER INSERT trigger in place — this exists for cells created or
+    bulk-loaded without it).
     """
     healed = 0
     while True:
@@ -150,15 +146,13 @@ def rebuild_chunk_rollup(db):
     Column semantics:
       - file_uuids: json_group_array(file_uuid) per chunk_id, NULL if none.
       - child_session_id / agent_type: from _edges_delegations, NULL if none.
-      - type / ext: computed for EVERY chunk (byte-identical to the CASE
-        expressions that used to live inline in the chunks view), so
-        ``type`` is a real materialized, indexable column and 'chunk' is a
-        genuine value rather than something COALESCEd at query time.
+      - type / ext: computed for EVERY chunk, so ``type`` is a real
+        materialized, indexable column and 'chunk' is a genuine value rather
+        than something COALESCEd at query time.
 
-    Every row of _raw_chunks gets a rollup row now (previously only rows
-    with a file-identity or delegation edge did) — but file_uuids /
-    child_session_id / agent_type stay NULL for edgeless chunks, exactly
-    as before. Only type/ext are populated unconditionally.
+    Every row of _raw_chunks gets a rollup row, but file_uuids /
+    child_session_id / agent_type stay NULL for edgeless chunks. Only
+    type/ext are populated unconditionally.
     """
     db.execute(CREATE_TABLE)
     db.execute(CREATE_ROLLUP_TRIGGER)

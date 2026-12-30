@@ -118,6 +118,10 @@ def _detect_existing_views(db: sqlite3.Connection) -> dict:
         # chunk view destroys the writable alias over `_metadata`.
         if name.startswith("_"):
             continue
+        # A view someone wrote is theirs. Rebuilt as a plain projection it would say something else,
+        # and the triggers that make it writable, as the Ledger's are, would go with it.
+        if name not in ("chunks", "sources") and not (sql or "").startswith(f"CREATE VIEW [{name}]"):
+            continue
         if sql and 'FROM _raw_sources' in sql and 'FROM _raw_chunks' not in sql:
             views[name] = 'source'
         else:
@@ -586,8 +590,8 @@ def _ensure_chunk_rollup_fresh(db: sqlite3.Connection) -> None:
     """Self-heal _enrich_chunk_rollup before a (re)installed view can read it.
 
     The claude_code/coding-agent chunks/messages views PK-probe
-    _enrich_chunk_rollup instead of an inline aggregate subquery (perf fix —
-    see flex.modules.claude_code.manage.chunk_rollup). Every known producer
+    _enrich_chunk_rollup instead of an inline aggregate subquery, for speed
+    (see flex.modules.claude_code.manage.chunk_rollup). Every known producer
     of that table (rebuild_all.py, enrichment.py, worker.py's daemon cycle,
     ingest-time upserts) keeps it fresh in the paths this module knows
     about — but install_views() is called from many places (install
@@ -606,12 +610,12 @@ def _ensure_chunk_rollup_fresh(db: sqlite3.Connection) -> None:
     ongoing staleness. One thing that looks tempting but is NOT done here:
 
     Comparing rollup row count against edge-table row/chunk_id counts to
-    detect a PARTIAL rollup. Tried this — it doesn't work.
+    detect a PARTIAL rollup. It doesn't work.
     rebuild_chunk_rollup() populates through a join against _raw_chunks,
     which correctly drops edge rows that can't join (orphaned
     _edges_file_identity rows referencing a chunk_id no longer in
-    _raw_chunks; _edges_delegations rows with a NULL chunk_id). Real
-    production cells have exactly such rows — a raw edge-table count and
+    _raw_chunks; _edges_delegations rows with a NULL chunk_id). Databases
+    have exactly such rows — a raw edge-table count and
     the rollup's count can legitimately and permanently differ by a
     handful of harmless orphan rows. Comparing raw counts makes
     install_views() see "stale" on every single call, forever, and pay a
@@ -624,12 +628,11 @@ def _ensure_chunk_rollup_fresh(db: sqlite3.Connection) -> None:
     after the AFTER INSERT trigger on _raw_chunks (see chunk_rollup.py) is
     in place, new gaps can't occur, so there's nothing to re-check.
     Ongoing routine freshness of file_uuids/child_session_id/agent_type
-    (which the trigger does NOT populate — only ingest-time upserts and
-    the periodic rebuild do) is still owned by
-    worker.py::_run_enrichment_cycle (step 9.5), which rebuilds
-    unconditionally every ~30 min.
+    (which the trigger does NOT populate) is kept by each loader as it
+    stores a row, and for a database with no rollup yet by the daily
+    enrichment.
 
-    Schema note: since the type/ext computed-column fix, EVERY row of
+    Schema note: EVERY row of
     _raw_chunks gets a rollup row (not just edge-bearing ones — type/ext
     must be a real materialized value for every chunk for the index on
     `type` to be usable). So the outage check below is keyed off
@@ -656,8 +659,6 @@ def _ensure_chunk_rollup_fresh(db: sqlite3.Connection) -> None:
     # swallowed by install_views()'s bare `except OperationalError: pass` — but
     # the trigger survives, so every future ingest into a social cell silently
     # leaks a junk row into a table no view or code path ever reads.
-    # (The docstring's old "creates at most one small empty table" stopped
-    # being true the moment the schema grew a trigger.)
     is_session_shaped = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_types_message'"
     ).fetchone() is not None
@@ -762,9 +763,17 @@ def install_views(
         except sqlite3.OperationalError:
             pass
 
+    # Views written for a database that keeps Claude Code's own records stand over the shared ones of the same name.
+    ours = view_dir.with_name('native-views')
+    ours = {f.stem for f in ours.glob('*.sql')} if view_dir.name == 'views' and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_raw_entries'").fetchone() else set()
+    ours &= {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'view'")}
+
     installed = []
     for sql_file in sorted(view_dir.glob('*.sql')):
         name, desc, sql = parse_view_file(sql_file)
+        if name in ours:
+            continue
         db.execute(f"DROP VIEW IF EXISTS [{name}]")
         db.executescript(sql)
         db.execute(
@@ -782,14 +791,3 @@ def install_views(
                params={'views': installed, 'source_dir': str(view_dir)},
                rows_affected=len(installed), source='views.py')
 
-
-def _validate_view(db: sqlite3.Connection, view_name: str,
-                   base_table: str = '_raw_chunks') -> bool:
-    """Check if view multiplies rows vs base table. Returns True if valid."""
-    base = db.execute(f"SELECT COUNT(*) FROM {base_table}").fetchone()[0]
-    view = db.execute(f"SELECT COUNT(*) FROM [{view_name}]").fetchone()[0]
-    if view > base:
-        raise ValueError(
-            f"View {view_name} multiplies rows: {view} > {base}"
-        )
-    return True

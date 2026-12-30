@@ -129,13 +129,13 @@ def entry_for_path(root: Path, path: Path, *, dir_excludes=None,
                    file_excludes=None, root_resolved: Path | None = None) -> VaultEntry | None:
     """Validate and describe one vault path without walking the whole vault."""
     # resolve() is a realpath: it walks EVERY component of the path. Called per
-    # file over a whole vault this dominates the scan — and on a slow mount
-    # (/mnt/c under WSL) it stalled the daemon's serial tick for minutes, starving
-    # capture and every corpus cell behind it.
+    # file over a whole vault this dominates the scan, and on a slow mount
+    # (/mnt/c under WSL) it can stall the daemon's serial tick for minutes,
+    # starving capture and every corpus cell behind it.
     #
     # Two costs, both avoidable without weakening the check:
-    #  - `root` is invariant, so resolving it per file was pure waste (the caller
-    #    now hands in the resolved root once per vault).
+    #  - `root` is invariant, so resolving it per file is pure waste (the caller
+    #    hands in the resolved root once per vault).
     #  - the walk yields paths already under `root`, so the ONLY way out of the
     #    vault is a symlink. lstat (is_symlink) is one syscall; realpath is one
     #    per component. Resolve only when there is actually a link to follow —

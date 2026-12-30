@@ -67,7 +67,7 @@ def build_repo_map(db) -> dict:
         WHERE repo_root IS NOT NULL AND repo_root != ''
     """).fetchall()
 
-    print(f"  {len(rows)} distinct repo_roots in cell")
+    print(f"  {len(rows)} distinct repo_roots in database")
 
     resolved = {}
     unresolved = []
@@ -87,7 +87,6 @@ def build_repo_map(db) -> dict:
     print(f"  Resolved: {len(resolved)}, Unresolved: {len(unresolved)}")
     if unresolved:
         print(f"  Unresolved (not in SOMA registry): {', '.join(unresolved)}")
-        print(f"  Tip: run `soma scan ~/projects` to register missing repos")
 
     return resolved
 

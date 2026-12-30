@@ -4,11 +4,13 @@ A chunk longer than the embedding model's window is tiled into token windows
 (flex/onnx/embed.py). The chunk's ``_raw_chunks.embedding`` is the pooled
 vector (the token-weighted mean of its windows), kept for compatibility. Each
 window's own vector lives in ``_raw_chunk_windows`` and retrieval scores a
-chunk by its best window (flex/retrieve/score.py).
+chunk by its best window (flex/retrieve/store_sql.py).
 
 A chunk that fits one window has exactly one vector, its pooled embedding, and
 no row here: the table holds only chunks with more than one window.
 """
+
+import hashlib
 
 import numpy as np
 
@@ -65,6 +67,83 @@ def store_windows(db, chunk_id: str, windows) -> int:
          for i, w in enumerate(windows)],
     )
     return len(windows)
+
+
+# Set in a database whose texts open with a paragraph that stands for the whole,
+# as a Ledger summary opens with its description.
+PARTS_KEY = "vec:parts"
+
+
+def in_parts(db) -> bool:
+    from flex.core import get_meta
+    return get_meta(db, PARTS_KEY) == "1"
+
+
+def parts_of(text: str) -> list[str]:
+    """The first paragraph, with a heading that stands before it, and the rest; or the text alone."""
+    if isinstance(text, bytes):         # stored from a file without a cast to text
+        text = text.decode("utf-8", "replace")
+    at = 0
+    while (gap := text.find("\n\n", at)) >= 0:
+        first, rest = text[:gap], text[gap:].strip()
+        if any(line.strip() and not line.startswith("#") and line.strip() != "Overview:" for line in first.splitlines()):
+            return [first, rest] if rest else [text]
+        at = gap + 2
+    return [text]
+
+
+def join_parts(cut: list[list[str]], pooled, windows) -> tuple[list, list]:
+    """Each text's vector and windows, from those of its parts in order."""
+    from flex.onnx.embed import pool_windows
+    vectors, joined, at = [], [], 0
+    for parts in cut:
+        n = len(parts)
+        joined.append(np.concatenate([np.atleast_2d(w) for w in windows[at:at + n]]))
+        vectors.append(pooled[at] if n == 1 else
+                       pool_windows(np.stack(pooled[at:at + n]), [len(p) for p in parts]).astype(np.float32))
+        at += n
+    return vectors, joined
+
+
+# A long text's windows, kept as they are made until it has them all.
+PROGRESS_TABLE = "_embedding_progress"
+
+
+def embed_long_text(db, chunk_id: str, text: str, encode_range, count: int) -> bool:
+    """Embed the next ``count`` windows of one text and commit them.
+
+    ``encode_range(text, start, count)`` returns (vectors, weights, total). When
+    the last window is in, the text gets its vector and windows, the same as from
+    one call, and True is returned. A job cut off between calls loses only what
+    the last call was making.
+    """
+    from flex.onnx.embed import pool_windows
+    from flex.retrieve.vector_generation import bump_vector_generation
+    db.execute(f"CREATE TABLE IF NOT EXISTS {PROGRESS_TABLE} (chunk_id TEXT NOT NULL, window_index INTEGER NOT NULL, "
+               "weight INTEGER NOT NULL, embedding BLOB NOT NULL, text_hash TEXT NOT NULL, "
+               "PRIMARY KEY (chunk_id, window_index)) WITHOUT ROWID")
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    db.execute(f"DELETE FROM {PROGRESS_TABLE} WHERE chunk_id = ? AND text_hash <> ?", (chunk_id, digest))
+    db.commit()
+    start = db.execute(f"SELECT count(*) FROM {PROGRESS_TABLE} WHERE chunk_id = ?", (chunk_id,)).fetchone()[0]
+    vectors, weights, total = encode_range(text, start, count)     # no transaction is open meanwhile
+    db.executemany(f"INSERT OR REPLACE INTO {PROGRESS_TABLE} VALUES (?,?,?,?,?)",
+                   [(chunk_id, start + i, w, np.asarray(v, dtype=np.float32).tobytes(), digest)
+                    for i, (v, w) in enumerate(zip(vectors, weights))])
+    whole = start + len(weights) >= total
+    if whole:
+        rows = db.execute(f"SELECT embedding, weight FROM {PROGRESS_TABLE} WHERE chunk_id = ? ORDER BY window_index",
+                          (chunk_id,)).fetchall()
+        windows = np.stack([np.frombuffer(r[0], dtype=np.float32) for r in rows])
+        vector = windows[0] if len(windows) == 1 else pool_windows(windows, [r[1] for r in rows])
+        ensure_window_table(db)
+        if db.execute("UPDATE _raw_chunks SET embedding = ? WHERE id = ? AND embedding IS NULL AND content = ?",
+                      (vector.astype(np.float32).tobytes(), chunk_id, text)).rowcount:
+            store_windows(db, chunk_id, windows)
+            bump_vector_generation(db, "_raw_chunks")
+        db.execute(f"DELETE FROM {PROGRESS_TABLE} WHERE chunk_id = ?", (chunk_id,))
+    db.commit()
+    return whole
 
 
 # What the embedder used to cut. These describe the past, to find the chunks
@@ -167,7 +246,7 @@ def main(argv=None) -> int:
     import sqlite3
 
     parser = argparse.ArgumentParser(prog="python -m flex.compile.windows")
-    parser.add_argument("cell", help="path to the cell database")
+    parser.add_argument("cell", help="path to the database")
     parser.add_argument("--dry-run", action="store_true",
                         help="count the chunks that need re-embedding; change nothing")
     parser.add_argument("--batch-size", type=int, default=16)

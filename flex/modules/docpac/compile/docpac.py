@@ -74,7 +74,7 @@ FOLDER_MAP = {
     'changes/session':          ('change',   'tracks'),
     'changes':                  ('change',   'changelog'),
     'current/architecture/ast': ('current',  'ast'),
-    'current/ast':              ('current',  'ast'),   # pre-0.50 folder convention
+    'current/ast':              ('current',  'ast'),   # older folder convention
     'current/architecture':     ('current',  'architecture'),
     'current':                  ('current',  'architecture'),
     'intended/architecture':    ('intended', 'architecture'),

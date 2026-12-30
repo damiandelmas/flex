@@ -1,5 +1,5 @@
 -- @name: orient
--- @description: Markdown/Obsidian cell orientation with views, presets, and samples
+-- @description: Markdown/Obsidian database orientation with views, presets, and samples
 -- @multi: true
 
 -- @query: about
@@ -9,7 +9,6 @@ SELECT value AS description FROM _meta WHERE key = 'description';
 SELECT 'start' AS topic, 'Use sections for chunk-level reading and notes for file-level metadata.' AS guidance
 UNION ALL
 SELECT 'semantic_search', 'Join vec_ops results to sections; pre-filter with SELECT id FROM sections when scoping by folder or tags.'
-WHERE NOT EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')
 UNION ALL
 SELECT 'semantic_search', 'Embed the question once with vec_slice(llm_embed_generate(''search_query: '' || :q), 0, 256) in a MATERIALIZED CTE; score _raw_chunks.embedding with 1 - vec_distance_cosine(vec_slice(embedding, 0, 256), q) and join to sections on id.'
 WHERE EXISTS (SELECT 1 FROM pragma_function_list WHERE name = 'vec_distance_cosine')

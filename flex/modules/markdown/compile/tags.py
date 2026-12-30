@@ -7,8 +7,8 @@ import re
 #
 # A tag is `#` + a letter-led [\w-/] run, where `#` is NOT preceded by a word char
 # or another `#`. The zero-width lookbehind admits a tag after ANY non-word boundary
-# (start, whitespace, `[`, `(`, `>`, `|`, `"`, `-`, table cells, …) — the previous
-# fixed `[\s,;(]` prefix missed ~45% of real inline tags. It still excludes mid-word
+# (start, whitespace, `[`, `(`, `>`, `|`, `"`, `-`, table cells, …), which a
+# fixed `[\s,;(]` prefix would miss. It still excludes mid-word
 # `word#x` (URL fragments), `##heading`, and `#1` (issue refs — digit-led).
 INLINE_TAG_RE = re.compile(r'(?<![\w#])#([^\W\d][\w\-/]*)', re.UNICODE)
 

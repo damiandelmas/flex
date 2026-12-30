@@ -71,7 +71,7 @@ def register_common_args(parser, *, source_flag: str, source_help: str, default_
     if source_flag not in existing:
         parser.add_argument(source_flag, default=None, help=source_help)
     if "--name" not in existing:
-        parser.add_argument("--name", default=None, help=f"Flex cell name (default: {default_name})")
+        parser.add_argument("--name", default=None, help=f"Flex database name (default: {default_name})")
 
 
 def run_from_spec(args, console, spec: dict[str, Any]) -> None:
@@ -84,11 +84,14 @@ def run_from_spec(args, console, spec: dict[str, Any]) -> None:
     from flex.modules.claude_code.compile.worker import bootstrap_claude_code_cell
     from flex.modules.claude_code.contract import validate_coding_agent_cell
     from flex.registry import register_cell
+    from flex import setup_search
     from flex.cli import (
         _install_claude_assets,
         _install_launchd,
         _install_systemd,
+        _install_windows,
         _patch_claude_json,
+        _runtime_setup_enabled,
         _start_services_direct,
         _verify_services,
     )
@@ -221,8 +224,9 @@ def run_from_spec(args, console, spec: dict[str, Any]) -> None:
         publish=True,
     )
 
-    if sys.platform != "win32":
-        managed = _install_systemd() or _install_launchd()
+    if _runtime_setup_enabled():
+        setup_search.install(lambda line: console.print(line, markup=False, highlight=False))
+        managed = _install_systemd() or _install_launchd() or _install_windows()
         time.sleep(1)
         worker_ok, mcp_ok = _verify_services()
         if not worker_ok or not mcp_ok:
@@ -235,7 +239,10 @@ def run_from_spec(args, console, spec: dict[str, Any]) -> None:
             failed.append("worker service is not running")
         if not mcp_ok:
             failed.append("MCP service is not running")
-    _patch_claude_json()
+
+        _patch_claude_json()
+    else:
+        console.print("  runtime             [green]externally managed[/green]")
 
     console.print()
     console.print(
@@ -245,10 +252,10 @@ def run_from_spec(args, console, spec: dict[str, Any]) -> None:
     console.print()
 
     panel = Text()
-    panel.append(f"{cell_type} cell ready.\n\n", style="cyan")
+    panel.append(f"{cell_type} database ready.\n\n", style="cyan")
     panel.append("Query examples:\n", style="bold")
     for example in spec.get("query_examples") or ("@orient", "@digest", "@file path='src/foo.py'"):
-        panel.append(f'  flex search --cell {name} "{example}"\n', style="dim")
+        panel.append(f'  flex search --database {name} "{example}"\n', style="dim")
     console.print(Panel(panel, padding=(1, 2), highlight=False))
     console.print()
 

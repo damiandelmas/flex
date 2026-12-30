@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 
 
-DOCUMENT_PROFILE_VERSION = 2
+DOCUMENT_PROFILE_VERSION = 3  # 3: a Markdown file's first chunk begins with its front matter
 DOCUMENT_IDENTITY_KEY = "fs:identity"
 DOCUMENT_IDENTITY_REQUIRED = "required"
 
@@ -271,10 +271,10 @@ def ensure_document_vector_contract(conn) -> None:
 
     relation = metadata_relation(conn)
     if relation is None:
-        raise DocumentProfileError("document cell has no metadata authority")
+        raise DocumentProfileError("document database has no metadata authority")
     conn.executemany(
         f"INSERT OR IGNORE INTO {relation}(key,value) VALUES(?,?)",
-        DOCUMENT_VECTOR_CONTRACT.items(),
+        [*DOCUMENT_VECTOR_CONTRACT.items(), ("vec:search", "sqlite-vec")],  # not in Qdrant until it is copied there
     )
 
 
@@ -284,7 +284,7 @@ def ensure_document_identity_contract(conn) -> None:
 
     relation = metadata_relation(conn)
     if relation is None:
-        raise DocumentProfileError("document cell has no metadata authority")
+        raise DocumentProfileError("document database has no metadata authority")
     conn.execute(
         f"INSERT OR IGNORE INTO {relation}(key,value) VALUES(?,?)",
         (DOCUMENT_IDENTITY_KEY, DOCUMENT_IDENTITY_REQUIRED),

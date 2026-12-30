@@ -19,8 +19,9 @@ typed dispatch for their cell types exists.
 
 from __future__ import annotations
 
-import fnmatch
 import bisect
+import errno
+import fnmatch
 import json
 import os
 import sqlite3
@@ -31,13 +32,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
 
+from flex.skip import names as skip_names, skipped
+
 # ─────────────────────────────────────────────────────────────────────────
 # Defaults + environment configuration
 # ─────────────────────────────────────────────────────────────────────────
 
 DEFAULT_QUIET_WINDOW_S = 0.5
 DEFAULT_MAX_LATENCY_S = 2.0
-DEFAULT_RECONCILE_INTERVAL_S = 60.0
 DEFAULT_QUEUE_MAX = 10_000
 REBUILD_BACKOFF_MIN_S = 30.0
 REBUILD_BACKOFF_MAX_S = 600.0
@@ -45,7 +47,6 @@ _UNKNOWN_DEBT_CELL = "__unknown__"
 
 ENV_QUIET_WINDOW_MS = "FLEX_WATCH_QUIET_WINDOW_MS"
 ENV_MAX_LATENCY_MS = "FLEX_WATCH_MAX_LATENCY_MS"
-ENV_RECONCILE_INTERVAL_S = "FLEX_WATCH_RECONCILE_INTERVAL_S"
 ENV_QUEUE_MAX = "FLEX_WATCH_QUEUE_MAX"
 ENV_DISABLE = "FLEX_WATCH_DISABLE"
 
@@ -54,7 +55,6 @@ ENV_DISABLE = "FLEX_WATCH_DISABLE"
 class WatchConfig:
     quiet_window: float = DEFAULT_QUIET_WINDOW_S
     max_latency: float = DEFAULT_MAX_LATENCY_S
-    reconcile_interval: float = DEFAULT_RECONCILE_INTERVAL_S
     queue_max: int = DEFAULT_QUEUE_MAX
     disabled: bool = False
 
@@ -95,14 +95,12 @@ def load_watch_config(env=None) -> WatchConfig:
     env = env if env is not None else os.environ
     quiet_ms = _env_positive(env, ENV_QUIET_WINDOW_MS, float, DEFAULT_QUIET_WINDOW_S * 1000)
     latency_ms = _env_positive(env, ENV_MAX_LATENCY_MS, float, DEFAULT_MAX_LATENCY_S * 1000)
-    reconcile_s = _env_positive(env, ENV_RECONCILE_INTERVAL_S, float, DEFAULT_RECONCILE_INTERVAL_S)
     queue_max = _env_positive(env, ENV_QUEUE_MAX, int, DEFAULT_QUEUE_MAX)
     disabled = _env_bool(env, ENV_DISABLE, False)
 
     return WatchConfig(
         quiet_window=quiet_ms / 1000.0,
         max_latency=latency_ms / 1000.0,
-        reconcile_interval=reconcile_s,
         queue_max=int(queue_max),
         disabled=disabled,
     )
@@ -136,6 +134,7 @@ class WatchRegistration:
     pattern: str
     recursive: bool = True
     reconcile_only: bool = False
+    skip: tuple = ()            # names flex does not read (flex/skip.py)
     # Root resolved once at construction; excluded from equality/hash so the
     # registration signature is unchanged. None means resolution failed.
     _root_resolved: Optional[Path] = field(
@@ -196,6 +195,8 @@ class WatchRegistration:
         return self._pattern_ok(rel.as_posix())
 
     def _pattern_ok(self, rel_str: str) -> bool:
+        if self.skip and skipped(rel_str, self.skip):
+            return False
         if fnmatch.fnmatch(rel_str, self.pattern):
             return True
         # fnmatch's translation of a leading '**/' requires a literal '/',
@@ -262,6 +263,8 @@ def registrations_for_cells(cells) -> list[WatchRegistration]:
             seen.add(key)
             registrations.append(WatchRegistration(
                 cell_name=cell["name"], root=root, pattern=root_pattern, recursive=True,
+                skip=skip_names() if cell.get("cell_type") == "filesystem"
+                else skip_names("code") if cell.get("cell_type") == "flex-code" else (),
             ))
             # Git publication is a tiny, lossless wake-up surface for a large
             # authored tree. A branch-ref change does not identify the complete
@@ -400,18 +403,26 @@ class InvalidationQueue:
                 existing["kind"] = inv.kind
                 self._coalesced_total += 1
 
-    def drain_ready(self, now: float) -> list:
+    def drain_ready(self, now: float, *, only: str | None = None, skip: str | None = None,
+                    quiet: float | None = None, max_latency: float | None = None) -> list:
         """Return invalidations whose quiet window elapsed or that hit
         maximum latency, removing them from the queue. This is a dequeue,
         rather than an acknowledgement of successful processing: callers must
         requeue a batch if their handler fails. Deterministically ordered by
         (cell_name, source_path) for stable, testable behavior.
+
+        `only` takes one cell's events and `skip` leaves one cell's for its own
+        lane. That lane may name a shorter quiet window and maximum latency.
         """
+        early = 0 if quiet is None else self.quiet_window - quiet
+        latest = self.max_latency if max_latency is None else max_latency
         ready = []
         with self._lock:
             for key, meta in list(self._entries.items()):
-                quiet_elapsed = now >= meta["deadline"]
-                max_hit = (now - meta["first"]) >= self.max_latency
+                if (only is not None and key[0] != only) or (skip is not None and key[0] == skip):
+                    continue
+                quiet_elapsed = now >= meta["deadline"] - early
+                max_hit = (now - meta["first"]) >= latest
                 if quiet_elapsed or max_hit:
                     cell_name, source_path = key
                     ready.append(Invalidation(cell_name, source_path, meta["first"], meta["kind"]))
@@ -601,16 +612,70 @@ def _make_handler(registration: WatchRegistration, queue: InvalidationQueue):
             if event.is_directory:
                 return
             self._enqueue(event.dest_path, "moved")
-            queue.mark_reconciliation_required(registration.cell_name)  # old path may be stale
+            self._gone(event.src_path)  # old path may be stale
 
         # Deletes carry no content to validate or sync — reconciliation
         # (and _raw_sources staying put) is the correctness path for
         # removals, not the event queue.
         def on_deleted(self, event):
             if not event.is_directory:
+                self._gone(event.src_path)
+
+        def _gone(self, path_str):
+            # Only a file this database could hold: a tool's temporary files
+            # come and go all day, and each would cost a full reconciliation.
+            if path_str and registration.prefilter(str(path_str)):
                 queue.mark_reconciliation_required(registration.cell_name)
 
     return _Handler()
+
+
+def _close_leaked(error) -> None:
+    """Give back the inotify instance of a watch that was refused half-way.
+
+    watchdog opens the instance, then adds one watch for each folder; when the
+    system refuses one of those it raises and leaves the instance open. Every
+    later try would take another, until none is left for any program.
+    """
+    trace = error.__traceback__
+    while trace is not None:
+        owner = trace.tb_frame.f_locals.get("self")
+        if type(owner).__name__ == "Inotify" and hasattr(owner, "_inotify_fd") and not owner._closed:
+            owner._closed = True
+            for name in ("_inotify_fd", "_kill_r", "_kill_w"):
+                try:
+                    os.close(getattr(owner, name))
+                except (AttributeError, OSError):
+                    pass
+        trace = trace.tb_next
+
+
+def _limit(name: str) -> str:
+    """What Linux allows one person's programs together; the lower of its two settings."""
+    values = []
+    for path in (f"/proc/sys/fs/inotify/max_user_{name}", f"/proc/sys/user/max_inotify_{name}"):
+        try:
+            values.append(int(Path(path).read_text()))
+        except (OSError, ValueError):
+            pass
+    return f"{min(values):,}" if values else "a limited number of"
+
+
+def refusal_words(root, error: str | None, code: int | None, documents_every: float | None = None) -> str:
+    """What a person is told when a folder cannot be followed. ``documents_every`` is
+    the seconds between whole checks of a document folder; None is a session folder."""
+    late = ("New messages are found within 30 seconds, not at once.\n" if documents_every is None else
+            f"Changes in {root} are found within {max(1, round(documents_every / 60))} min, not at once.\n")
+    if sys.platform == "linux" and code in (errno.EMFILE, errno.ENOSPC):
+        what = (f"{_limit('instances')} file watchers" if code == errno.EMFILE
+                else f"{_limit('watches')} watched folders")
+        return (late +
+                f"Linux allows your programs {what} together, and all are taken.\n"
+                "Nothing is lost, and there is nothing you must do. flex goes back to instant updates\n"
+                "when one is free. Closing programs you no longer need, such as old agents, frees some.")
+    return (late +
+            f"The system does not report changes in {root}: {error or 'unknown reason'}.\n"
+            "Nothing is lost. flex tries again by itself.")
 
 
 class Watcher:
@@ -629,6 +694,7 @@ class Watcher:
         self.backend: Optional[str] = None
         self.healthy: bool = False
         self.last_error: Optional[str] = None
+        self.last_errno: Optional[int] = None
 
     def start(self) -> bool:
         try:
@@ -655,7 +721,9 @@ class Watcher:
             observer.start()
         except Exception as e:
             self.last_error = str(e)
+            self.last_errno = getattr(e, "errno", None)
             self.healthy = False
+            _close_leaked(e)
             try:
                 observer.stop()
             except Exception:
@@ -665,7 +733,7 @@ class Watcher:
 
         self.backend = type(observer).__name__
         self.healthy = True
-        self.last_error = None
+        self.last_error = self.last_errno = None
         if self.registration.reconcile_only:
             print(
                 f"[watch] publication observer ready: "
@@ -776,6 +844,17 @@ class WatcherSet:
                 file=sys.stderr,
             )
 
+    def refused(self, documents_every=lambda database: None) -> list[dict]:
+        """The folders whose changes are not reported now, with words for a person.
+
+        One not started yet has no error and is not among them.
+        """
+        return [{"database": w.registration.cell_name, "folder": str(w.registration.root),
+                 "message": refusal_words(w.registration.root, w.last_error, w.last_errno,
+                                          documents_every(w.registration.cell_name))}
+                for w in list(self.watchers)
+                if not w.healthy and w.last_error and not w.registration.reconcile_only]
+
     def start_background(self) -> None:
         """Initialize recursive observers without blocking structural capture."""
         if self._start_thread is not None and self._start_thread.is_alive():
@@ -882,8 +961,8 @@ class WatcherSet:
 
     def stop(self, timeout: float = 5.0) -> None:
         # Stop every backend first, then share one deadline across joins.
-        # A per-watcher timeout makes shutdown grow as roots * timeout (49
-        # live roots once did), which exceeds systemd's service deadline.
+        # A per-watcher timeout makes shutdown grow as roots * timeout,
+        # which with many roots exceeds systemd's service deadline.
         self._stop_requested = True
         for watcher in self.watchers:
             watcher.request_stop()

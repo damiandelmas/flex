@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import base64
 import hashlib
 import json
@@ -83,6 +82,8 @@ class ExtractionResult:
     fields: tuple[ExtractedField, ...] = ()
     frontmatter: tuple[ExtractedFrontmatter, ...] = ()
     wikilinks: tuple[str, ...] = ()
+    links: tuple = ()                 # ordinary Markdown links, each with its section's position
+    page_title: str | None = None
     error: str | None = None
 
 
@@ -161,10 +162,19 @@ def _markdown(entry: FileEntry, text: str, digest: str) -> ExtractionResult:
     )
     from flex.modules.markdown.compile.tags import extract_inline_tags, merge_tags
     from flex.modules.markdown.compile.wikilinks import extract_raw_wikilinks
+    from flex.modules.wiki.links import extract_links, page_title, sections_of
 
     fm, body = parse_frontmatter(text)
     parsed = chunk_markdown(body, entry.path.stem)
     compute_char_offsets(text, parsed)
+    # The file begins with its front matter, so its first chunk does too: a field
+    # such as a skill's description is then embedded and full-text searched with the
+    # text that follows it. Parsed fields stay in _fields_frontmatter as before; the
+    # block is not given to the chunker, where a YAML line before "---" would read
+    # as a heading, and not to dataview, whose inline fields come from raw_content.
+    block = text[:len(text) - len(body)].strip() if body and text.endswith(body) else ""
+    if fm and block and parsed:
+        parsed[0].content = f"{block}\n{parsed[0].content}"
     chunks = []
     parent_at_depth: dict[int, str] = {}
     fields = []
@@ -204,64 +214,30 @@ def _markdown(entry: FileEntry, text: str, digest: str) -> ExtractionResult:
         digest, entry.size_bytes, entry.mtime_ns, tuple(chunks), markdown=meta,
         fields=tuple(fields), frontmatter=_frontmatter_rows(fm),
         wikilinks=tuple(extract_raw_wikilinks(body)),
+        links=tuple(sections_of(extract_links(body, entry.source_id, entry.root), parsed)),
+        page_title=page_title(fm, body, entry.path.stem),
     )
 
 
 def _code(entry: FileEntry, text: str, digest: str) -> ExtractionResult:
-    from flex.compile.chunkers import _build_code_tree, _build_code_tree_ts
-    from flex.modules.fs.compile.index_code import _extract_imports
+    from flex.compile import code
 
     ext = entry.path.suffix.lower().lstrip(".")
-    degraded = False
-    if ext == "py":
-        try:
-            ast.parse(text)
-        except SyntaxError:
-            degraded = True
-        nodes = _build_code_tree(entry.source_id, text)
-    else:
-        nodes = _build_code_tree_ts(entry.source_id, text, ext)
-        try:
-            from flex.compile.chunkers import _ts_language
-            from tree_sitter import Parser
-            language = _ts_language(ext)
-            degraded = language is None or Parser(language).parse(text.encode()).root_node.has_error
-        except Exception:
-            degraded = True
+    said = code.read(text, ext, entry.source_id)
+    nodes = said["nodes"]
     chunks = tuple(
         _chunk(
-            entry.source_id, node.get("content", ""), pos, chunk_kind="code",
-            title=node.get("section_title"), section_type="code",
-            depth=int(node.get("depth") or 0), parent=node.get("container_id"),
-            language=ext,
+            entry.source_id, node["content"], pos, chunk_kind="code", title=node["section_title"], section_type="code",
+            depth=node["depth"], parent=node["container_id"], language=ext,
         )
         for pos, node in enumerate(nodes)
     )
-    # Normalize node ids because _chunk owns deterministic common ids.
-    node_ids = {node.get("id"): chunks[pos].id for pos, node in enumerate(nodes)}
-    chunks = tuple(
-        ExtractedChunk(
-            c.id, c.content, c.chunk_kind, c.section_title, c.section_type, c.position,
-            c.depth, node_ids.get(c.container_id, c.container_id), c.content_hash, c.language,
-        ) for c in chunks
-    )
-    symbols = tuple(
-        ExtractedSymbol(node.get("section_title"), chunks[pos].id)
-        for pos, node in enumerate(nodes)
-        if node.get("section_title") and not node["section_title"].startswith("(")
-    )
-    calls = tuple(
-        ExtractedCall(chunks[pos].id, name)
-        for pos, node in enumerate(nodes) for name in node.get("_calls", ())
-    )
-    imports = tuple(
-        (module, name)
-        for _source, module, name in _extract_imports(str(entry.path), ext, text=text)
-    )
     return ExtractionResult(
         entry.source_id, str(entry.path), entry.path.name, "code", "indexed",
-        "degraded" if degraded else "ok", digest, entry.size_bytes, entry.mtime_ns,
-        chunks, symbols, calls, imports,
+        "ok" if said["whole"] else "degraded", digest, entry.size_bytes, entry.mtime_ns, chunks,
+        tuple(ExtractedSymbol(node["section_title"], node["id"]) for node in nodes if node["section_type"] != "module"),
+        tuple(ExtractedCall(nodes[i]["id"], name) for i, name, _line, _column in said["calls"]),
+        tuple(said["imports"]),
     )
 
 

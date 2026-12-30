@@ -14,6 +14,7 @@ from flex.modules.fs.compile.schema import (
     DOCUMENT_PROFILE_VERSION, document_identity_required, ensure_schema,
 )
 from flex.modules.fs.compile.walker import FileEntry
+from flex.modules.wiki.schema import delete_page, write_page
 
 
 class ExtractionFailure(RuntimeError):
@@ -115,9 +116,69 @@ def _pool_source_embedding(chunk_blobs: list[bytes]) -> bytes | None:
     return np.ascontiguousarray(mean, dtype=np.float32).tobytes()
 
 
-def _compute_embeddings(result: ExtractionResult, embed_fn) -> tuple[list[bytes], bytes | None]:
-    chunk_blobs = _compute_chunk_embeddings(result.chunks, embed_fn)
+def _compute_embeddings(result: ExtractionResult, embed_fn, reusable=None
+                        ) -> tuple[list[bytes], bytes | None]:
+    """Embed the chunks that have no reusable vector; reuse the rest."""
+    reusable = reusable or [None] * len(result.chunks)
+    todo = [i for i, blob in enumerate(reusable) if blob is None]
+    fresh = _compute_chunk_embeddings(tuple(result.chunks[i] for i in todo), embed_fn)
+    chunk_blobs = list(reusable)
+    for i, blob in zip(todo, fresh):
+        chunk_blobs[i] = blob
     return chunk_blobs, _pool_source_embedding(chunk_blobs)
+
+
+def _vector_width(conn: sqlite3.Connection) -> int | None:
+    """Bytes in one stored chunk vector under the cell's contract, or None."""
+    try:
+        row = conn.execute("SELECT value FROM _meta WHERE key='embedding_dim'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    try:
+        return 4 * int(row[0]) if row and int(row[0]) > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def reusable_embeddings(conn: sqlite3.Connection, result: ExtractionResult
+                        ) -> list[tuple[bytes, str] | None]:
+    """For each new chunk, a stored (vector, old chunk id) with the same text.
+
+    A chunk's vector depends only on its text and the model, so a chunk whose
+    text (content_hash) the same file already holds, embedded under the cell's
+    current contract (a vector of the contract's width), takes that vector
+    instead of being embedded again. A repeated text takes its first stored
+    vector. A cell with no vector contract (the structural profile) reuses
+    nothing.
+    """
+    width = _vector_width(conn)
+    if not width or not result.chunks:
+        return [None] * len(result.chunks)
+    found: dict[str, tuple[bytes, str]] = {}
+    for content_hash, blob, chunk_id in conn.execute(
+        "SELECT t.content_hash, c.embedding, c.id FROM _edges_source AS e "
+        "JOIN _types_filesystem AS t ON t.chunk_id = e.chunk_id "
+        "JOIN _raw_chunks AS c ON c.id = e.chunk_id "
+        "WHERE e.source_id = ? AND c.embedding IS NOT NULL "
+        "ORDER BY t.position, c.id",
+        (result.source_id,),
+    ):
+        if content_hash and blob is not None and len(blob) == width:
+            found.setdefault(content_hash, (blob, chunk_id))
+    return [found.get(chunk.content_hash) for chunk in result.chunks]
+
+
+def _window_rows(conn: sqlite3.Connection, chunk_ids) -> dict[str, list[tuple[int, bytes]]]:
+    from flex.compile.windows import WINDOW_TABLE, has_window_table
+    if not chunk_ids or not has_window_table(conn):
+        return {}
+    rows: dict[str, list[tuple[int, bytes]]] = {}
+    for chunk_id in set(chunk_ids):
+        rows[chunk_id] = conn.execute(
+            f"SELECT window_index, embedding FROM {WINDOW_TABLE} WHERE chunk_id = ? "
+            "ORDER BY window_index", (chunk_id,),
+        ).fetchall()
+    return rows
 
 
 def _old_chunk_ids(conn: sqlite3.Connection, source_id: str) -> list[str]:
@@ -145,6 +206,7 @@ def _delete_source_rows(conn: sqlite3.Connection, source_id: str, *,
     conn.execute("DELETE FROM _symbols WHERE file_id=?", (source_id,))
     conn.execute("DELETE FROM _edges_import WHERE source_id=?", (source_id,))
     conn.execute("DELETE FROM _types_markdown_source WHERE source_id=?", (source_id,))
+    delete_page(conn, source_id)
     conn.execute("DELETE FROM _edges_wikilink_raw WHERE source_id=?", (source_id,))
     conn.execute("DELETE FROM _edges_wikilink WHERE from_path=?", (source_id,))
     conn.execute("DELETE FROM _edges_wikilink_unresolved WHERE from_path=?", (source_id,))
@@ -153,6 +215,31 @@ def _delete_source_rows(conn: sqlite3.Connection, source_id: str, *,
         conn.execute("DELETE FROM _edges_fs_identity WHERE source_id=?", (source_id,))
     if drop_state:
         conn.execute("DELETE FROM _filesystem_source_state WHERE source_id=?", (source_id,))
+
+
+def _delete_windows(conn: sqlite3.Connection, chunk_ids) -> None:
+    from flex.compile.windows import WINDOW_TABLE, has_window_table
+    if chunk_ids and has_window_table(conn):
+        conn.executemany(f"DELETE FROM {WINDOW_TABLE} WHERE chunk_id = ?",
+                         [(cid,) for cid in chunk_ids])
+
+
+def _carry_windows(conn, result, reused, windows, old_ids) -> None:
+    """Window vectors follow a reused chunk to its new id; the windows of
+    chunks the file no longer holds are removed."""
+    from flex.compile.windows import WINDOW_TABLE, has_window_table
+    if not has_window_table(conn):
+        return
+    new_ids = {chunk.id for chunk in result.chunks}
+    for chunk, r in zip(result.chunks, reused):
+        if r is None or r[1] == chunk.id or not windows.get(r[1]):
+            continue
+        conn.executemany(
+            f"INSERT OR REPLACE INTO {WINDOW_TABLE}(chunk_id, window_index, embedding) "
+            "VALUES(?,?,?)",
+            [(chunk.id, index, blob) for index, blob in windows[r[1]]],
+        )
+    _delete_windows(conn, [cid for cid in old_ids if cid not in new_ids])
 
 
 def _mint_identity(conn: sqlite3.Connection, result: ExtractionResult) -> None:
@@ -221,11 +308,14 @@ def _resolve_wikilinks(conn: sqlite3.Connection) -> None:
     }
     maps = build_resolution_maps(entries, aliases)
     first_chunks = dict(conn.execute(
-        "SELECT es.source_id, es.chunk_id FROM _edges_source es "
-        "JOIN _types_filesystem t ON t.chunk_id=es.chunk_id "
-        "WHERE t.position=(SELECT MIN(t2.position) FROM _types_filesystem t2 "
-        "JOIN _edges_source es2 ON es2.chunk_id=t2.chunk_id "
-        "WHERE es2.source_id=es.source_id)"
+        # Beside MIN, SQLite gives the row the minimum came from. Asking for it
+        # row by row reads a long document once for each of its parts.
+        "SELECT source_id, chunk_id FROM ("
+        "SELECT es.source_id, es.chunk_id, MIN(t.position) "
+        "FROM (SELECT DISTINCT source_id FROM _edges_wikilink_raw) w "
+        "CROSS JOIN _edges_source es ON es.source_id=w.source_id "
+        "CROSS JOIN _types_filesystem t ON t.chunk_id=es.chunk_id "
+        "GROUP BY es.source_id)"
     ).fetchall())
     conn.execute("DELETE FROM _edges_wikilink")
     conn.execute("DELETE FROM _edges_wikilink_unresolved")
@@ -245,6 +335,25 @@ def _resolve_wikilinks(conn: sqlite3.Connection) -> None:
             )
 
 
+LINKS_DUE_KEY = "fs:links_due"
+
+
+def _links_changed(conn: sqlite3.Connection, defer: bool) -> None:
+    """Resolve links now, or note in the same transaction that they are owed.
+
+    Links are resolved for the whole database, so a batch does it once at its
+    end. The note outlives a job that is stopped first: the next pass pays it.
+    """
+    if defer:
+        conn.execute("INSERT OR REPLACE INTO _meta(key,value) VALUES(?,'1')", (LINKS_DUE_KEY,))
+    else:
+        _resolve_wikilinks(conn)
+
+
+def links_due(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM _meta WHERE key=?", (LINKS_DUE_KEY,)).fetchone() is not None
+
+
 def refresh_wikilinks(conn: sqlite3.Connection) -> None:
     """Resolve all accepted raw Markdown links in one atomic projection pass."""
     ensure_schema(conn)
@@ -252,6 +361,7 @@ def refresh_wikilinks(conn: sqlite3.Connection) -> None:
     try:
         conn.execute("BEGIN IMMEDIATE")
         _resolve_wikilinks(conn)
+        conn.execute("DELETE FROM _meta WHERE key=?", (LINKS_DUE_KEY,))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -333,6 +443,7 @@ def _insert_result(conn: sqlite3.Connection, result: ExtractionResult,
             "INSERT INTO _edges_wikilink_raw(source_id,raw_target) VALUES(?,?)",
             [(result.source_id, target) for target in result.wikilinks],
         )
+        write_page(conn, result)
         if obsidian:
             conn.executemany(
                 "INSERT INTO _fields_inline(chunk_id,source_id,field_key,field_value) "
@@ -396,6 +507,19 @@ def apply_result(conn: sqlite3.Connection, result: ExtractionResult, *,
                 f"{expected_generation}, found {current_generation}"
             )
         accepted_generation = current_generation + 1
+        # Reuse is decided here, inside the transaction and after the generation
+        # check: a vector seen before embedding was only a hint.
+        reused = (reusable_embeddings(conn, result)
+                  if result.status == "indexed" else [])
+        old_ids = _old_chunk_ids(conn, result.source_id)
+        windows = _window_rows(conn, [r[1] for r in reused if r is not None])
+        if result.status == "indexed":
+            given = list(chunk_embeddings or [None] * len(result.chunks))
+            merged = [blob if blob is not None else (r[0] if r is not None else None)
+                      for blob, r in zip(given, reused)]
+            if source_embedding is None and merged and all(b is not None for b in merged):
+                source_embedding = _pool_source_embedding(merged)
+            chunk_embeddings = merged
         _delete_source_rows(conn, result.source_id, drop_state=True)
         if result.status == "empty":
             _mint_identity(conn, result)
@@ -410,10 +534,11 @@ def apply_result(conn: sqlite3.Connection, result: ExtractionResult, *,
             _write_state(
                 conn, result, "indexed", accepted_generation=accepted_generation,
             )
+            _carry_windows(conn, result, reused, windows, old_ids)
         else:
             raise ValueError(f"unsupported extraction status: {result.status}")
-        if result.file_kind == "markdown" and not _defer_wikilinks:
-            _resolve_wikilinks(conn)
+        if result.file_kind == "markdown":
+            _links_changed(conn, _defer_wikilinks)
         if sidecar_callback is not None:
             sidecar_callback(
                 conn,
@@ -503,9 +628,18 @@ def index_file(conn: sqlite3.Connection, entry: FileEntry, *, embed_fn=None,
     chunk_embeddings: list[bytes] | None = None
     source_embedding = None
     if enabled and result.status == "indexed":
-        chunk_embeddings, source_embedding = _compute_embeddings(
-            result, embed_fn or _resolve_embedder(conn),
-        )
+        hint = [r[0] if r is not None else None
+                for r in reusable_embeddings(conn, result)]
+        if all(blob is not None for blob in hint):
+            chunk_embeddings = None   # every chunk reused: apply_result re-reads them
+        else:
+            chunk_embeddings, source_embedding = _compute_embeddings(
+                result, embed_fn or _resolve_embedder(conn), hint,
+            )
+            # Reused vectors go to apply_result as None, for its binding read.
+            chunk_embeddings = [None if h is not None else blob
+                                for h, blob in zip(hint, chunk_embeddings)]
+            source_embedding = None
     return apply_result(
         conn, result, chunk_embeddings=chunk_embeddings,
         source_embedding=source_embedding, obsidian=obsidian,
@@ -551,9 +685,10 @@ def delete_source(conn: sqlite3.Connection, source_id: str, *, obsidian: bool = 
         chunks = conn.execute(
             "SELECT COUNT(*) FROM _edges_source WHERE source_id=?", (source_id,)
         ).fetchone()[0]
+        _delete_windows(conn, _old_chunk_ids(conn, source_id))
         _delete_source_rows(conn, source_id, drop_identity=True, drop_state=True)
-        if previous[1] == "markdown" and not _defer_wikilinks:
-            _resolve_wikilinks(conn)
+        if previous[1] == "markdown":
+            _links_changed(conn, _defer_wikilinks)
         if sidecar_callback is not None:
             sidecar_callback(conn, PublicationEvent(
                 status="removed",

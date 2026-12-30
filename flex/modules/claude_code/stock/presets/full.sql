@@ -8,7 +8,8 @@ WITH target AS (
     -- IDs returned by every retrieval surface are exact primary keys. Keeping
     -- fuzzy-id recovery in this branch turned an exact lookup into a 900K-row
     -- scan because SQLite had to satisfy the leading-wildcard OR.
-    WHERE id = :id
+    -- A section of a file, <message id>:fb:<n>, resolves to the message that holds the whole file.
+    WHERE id = CASE WHEN instr(:id, ':fb:') > 0 THEN substr(:id, 1, instr(:id, ':fb:') - 1) ELSE :id END
     LIMIT 1
 ),
 chunk_marker AS (

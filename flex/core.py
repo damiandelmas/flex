@@ -194,7 +194,7 @@ def validate_cell(db: sqlite3.Connection):
         errors.append(f"{len(orphans)} chunks have no source edge")
 
     if errors:
-        raise ValueError("Cell validation failed: " + "; ".join(errors))
+        raise ValueError("Database validation failed: " + "; ".join(errors))
 
 
 def validate_tree_projection(

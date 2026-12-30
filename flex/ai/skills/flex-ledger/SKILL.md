@@ -1,228 +1,168 @@
 ---
-name: flex:ledger
-description: Use Flex Ledger as a SQL-native continuity and commentary layer over exact objects in any Flex cell. Use when the user asks to annotate the current conversation or another Flex object, recover session context after compaction, inspect an annotation trajectory, or revise/remove commentary without changing its canonical target.
+name: flex-ledger
+description: "Read the flex Ledger: notes on past agent sessions, each tied to the exact messages it is about. Use to see what happened lately, pick up earlier work after a compaction or in a new session, learn what another agent did, or find when and why something was decided, and to get from a short description down to the original words. Read this page in full before using it."
+keywords: "Ledger, flex ledger, ledger, continuity, description, summary, message, landmark, note, annotations, recent, catch up, pick up, compaction, handover, what happened, what was decided, session history, table of contents, agent memory, progressive disclosure, ledger_entries"
+key_phrases: "what happened lately, where did we leave off, what was decided and why, what has that agent been doing, how did we end up with this, find the exact words"
 ---
 
-# flex:ledger
+# The Ledger
 
-Ledger is a thin authored index over canonical Flex objects. Canonical content
-and authority remain with each target's owning cell.
+**ALWAYS RUN THE ORIENT FIRST: `flexsql ledger "@orient"`. IT SAYS WHAT THIS LEDGER HOLDS.** A new one is empty and fills as agents write in it, with the skill `flex-ledger-write`.
 
-```text
-Flex cell + object ID   canonical evidence
-Ledger annotation      why that object matters
-SQL                     selection and composition
-@index                  navigable continuity map
-@hydrate                compact lineage plus recent exact evidence
-```
+## Abstract
 
-Ledger's agent interface is its presets and ordinary SQL. MCP, Console, and
-the raw Flex search shell are transports for the same relational contract.
+The Ledger holds short notes on past agent sessions. Each note names the exact messages it is about, so an agent can see what happened in a long session, choose a place in it, and open the original words there.
 
-## Begin with the live contract
+## Overview
 
-For the calling session:
+A session is kept whole, line by line, and is too long to read again. The Ledger is a shorter way of reading it. You start with descriptions, two or three sentences each, open the summary of a stretch that matters, and open its messages when you need the words themselves. A session id and a line number mark the place, and they are the same at every depth.
+
+## One place, three depths
+
+A description, a summary and a message are not three records of different things. They are one place in a session, read at more or less length.
 
 ```text
-cell="ledger" query="@orient"
+description    two or three sentences: what this was about, how it came out
+     │
+     ▼
+summary        what happened, in order: what was decided, what failed, where it ended
+     │
+     ▼
+message        the original, word for word
 ```
 
-The runtime-bound session is the default seed. This orientation is
-content-free: it describes the selected topology, available relations,
-navigation surfaces, mutation SQL, and limitations without returning
-annotations or messages.
+Most of a session is covered by summaries, each standing for a stretch of messages. A **landmark** is one message marked because its exact words matter: a decision, a correction, a change of direction, a result. It has a description and no summary, so you go straight from its description to the message.
 
-Whole-cell investigation uses:
+Read down only as far as the question needs. "Is this session about search?" ends at a description. "What did the user decide?" ends at a message.
 
-```text
-cell="ledger" query="@orient global"
+## What happened lately?
+
+Run this first. It returns descriptions with the time, the session and the lines to open, then the newest messages that have no note yet, so the end of a live session is not missed. `first` and `last` are the lines a row stands for. It shows the newest matches, and its last row says how many there were; `last=` asks for more.
+
+```bash
+flexsql ledger "@recent who=$CLAUDE_CODE_SESSION_ID last=10"       # your own session
+flexsql ledger "@recent since='-1 hour'"                           # everyone
 ```
 
-The live schema and presets are authoritative. The examples here illustrate
-the procedure; orientation supplies the executable contract.
+## Find a subject
 
-## Recover continuity
+Search by the names a note would use: the tool, the page, the feature, the client. Give several likely names joined with `OR`, not one: a note uses its writer's words, not yours. Put double quotes around a phrase or a name with a dot or a hyphen in it. The user dictates, so a name may be spelled as it sounds; give both spellings. `who` and `since` narrow it.
 
-After compaction, begin directly with:
-
-```text
-cell="ledger" query="@hydrate"
+```bash
+flexsql ledger "@recent about='checkout OR payment' last=40"
+flexsql ledger "@recent about='\"cart.py\"'"
 ```
 
-`@hydrate` is the continuity handoff. It supersedes the general Flex habit of
-orienting a target provider cell before reading it: do not run `@orient` on
-Codex, Claude Code, or another target merely to reconstruct the recovered
-lineage. Ledger returns the selected annotations together with their exact
-canonical target messages in provider-native source order.
+That gives the newest notes. For how a subject began, read its landmarks from the oldest. In order they are its history, and a later one can reverse an earlier one. Set the date near where the subject begins, since a common word fills the limit with older things. When the thing was renamed along the way, search the new name too.
 
-Large handoffs may be delivered through cursor or result-window pages. Follow
-the returned continuation automatically as part of this one hydration
-operation, until every selected landmark's annotation and canonical source
-body have been read. Pagination is transport mechanics, not a new research
-step. The terminal receipt reports:
-
-```text
-lineage_complete
-remaining_landmarks
-has_more
-next
+```bash
+flexsql ledger <<'EOF'
+SELECT datetime(e.message_ts, 'unixepoch', 'localtime') AS at, e.session_id,
+       substr(e.target_chunk_id, length(e.session_id) + 2) AS first, e.description
+FROM keyword('checkout OR payment') AS k
+JOIN ledger_entries AS e ON e.annotation_id = k.id
+WHERE e.kind = 'landmark' AND e.message_ts >= unixepoch('2026-01-01')
+ORDER BY e.message_ts
+LIMIT 40;
+EOF
 ```
 
-`lineage_complete=1` means every selected landmark is represented. Complete
-hydration is established only after the cursor/window sequence has delivered
-every selected canonical source body. Do not substitute a fresh target-cell
-search for those continuations.
+When you don't know the words a note would use, ask by meaning. Write a sentence as the note itself might put it, not a question:
 
-Use explicit cursor mode only when the initial `@hydrate` receipt says more
-landmarks remain outside its first packet. Follow each returned `next` query
-until `has_more=0`:
-
-```text
-cell="ledger" query="@hydrate after=__start__"
-cell="ledger" query="<NEXT>"
+```bash
+flexsql ledger <<'EOF'
+SELECT datetime(e.message_ts, 'unixepoch', 'localtime') AS at, e.kind, e.session_id,
+       substr(e.target_chunk_id, length(e.session_id) + 2) AS first, e.description
+FROM vec_ops('similar:the user complains that the checkout fails for gift cards and says what should happen pool:20') AS v
+JOIN ledger_entries AS e ON e.annotation_id = v.id
+ORDER BY v.score DESC;
+EOF
 ```
 
-If the general Flex result gate windows a large response, repeat the identical
-query with `!` to receive only unseen fragments from its immutable,
-caller-scoped snapshot. Hydration is complete when that window reports
-`has_more=0`.
+It finds what a note is about, not one exact note, and a common word such as "error" can lead it to another subject. When you know a name, search by the name first.
 
-Only after hydration is complete may an agent orient or query a target cell,
-and only when the next task creates a genuinely new corpus question that the
-recovered lineage does not answer. That is a deliberate investigation phase,
-not continuity recovery.
+Notes use their writer's words. When you know what the user said, search their messages instead:
 
-Native conversation compaction is supplemental context. Ledger rehydration
-begins with `@hydrate`.
-
-## Navigate before opening everything
-
-```text
-cell="ledger" query="@index"
-cell="ledger" query="@index seed=<ANNOTATION_ID> depth=1 limit=40"
+```bash
+flexsql claude_code <<'EOF'
+SELECT datetime(t.timestamp, 'unixepoch', 'localtime') AS at, t.session_id, t.line, k.snippet
+FROM keyword('checkout OR payment') AS k
+JOIN transcript AS t ON t.id = k.id
+WHERE t.type = 'user' AND t.content_type = 'text' AND t.isMeta IS NOT 1 AND t.sender IS NULL
+  AND t.session_id NOT LIKE 'agent-%' AND t.timestamp >= unixepoch('2026-01-01')
+  AND t.content NOT LIKE '%<task-notification>%' AND t.content NOT LIKE 'This session is being continued%'
+ORDER BY t.timestamp
+LIMIT 20;
+EOF
 ```
 
-`@index` is a query-local PageIndex-style projection: identity, map, seeded
-node, lineage, neighborhood, and relations. Its nodes resolve to Ledger
-annotations and their canonical targets. Use it when the shape of the
-trajectory matters; ordinary post-compaction continuity normally needs only
-`@hydrate`.
+## Read one session from start to end
 
-## Annotate the current conversation
+Its descriptions in order are its table of contents. For a very long session, add `AND kind = 'landmark'` to read only the turning points.
 
-When the user asks to annotate this conversation, the runtime supplies its
-exact provider and session identity.
-
-1. Run caller-scoped `@orient` to resolve the target cell and session seed.
-2. Open the target provider's compact message index for that exact session:
-
-   ```text
-   cell="<TARGET_CELL>" query="@message-index session=<SESSION_ID> limit=200"
-   ```
-
-3. Select only meaningful completed user or assistant turns.
-4. Execute the `INSERT` shown in Ledger's `mutation_contract` against the
-   public `annotations` relation.
-5. Verify the result through `@index` or direct SQL.
-
-Completed provider messages are structurally addressable immediately. Their
-text, metadata, FTS entries, and relations publish together; vector embeddings
-converge asynchronously. Annotate the intended exact message.
-
-## Mutate through SQL
-
-The global and caller-scoped orientations expose complete `add`, `revise`, and
-`remove` statements. Their essential forms are:
-
-```sql
-INSERT INTO annotations(
-    annotation_id, note, target_cell_id, target_chunk_id,
-    wing, hall, room, weight,
-    author_provider, author_session_id, author_source
-) VALUES (
-    ledger_annotation_id(:target_cell_id, :target_chunk_id),
-    :note, :target_cell_id, :target_chunk_id,
-    :wing, :hall, :room, :weight,
-    ledger_author_provider(),
-    ledger_author_session_id(),
-    ledger_author_source()
-)
-RETURNING annotation_id, target_cell_id, target_chunk_id;
+```bash
+flexsql ledger <<'EOF'
+SELECT datetime(message_ts, 'unixepoch', 'localtime') AS at, kind,
+       substr(target_chunk_id, length(session_id) + 2) AS first,
+       substr(coalesce(target_end_chunk_id, target_chunk_id), length(session_id) + 2) AS last,
+       description
+FROM ledger_entries
+WHERE session_id = '<session>'
+ORDER BY message_ts;
+EOF
 ```
 
-```sql
-UPDATE annotations
-SET note=:note,
-    wing=:wing,
-    hall=:hall,
-    room=:room,
-    weight=:weight,
-    author_provider=ledger_author_provider(),
-    author_session_id=ledger_author_session_id(),
-    author_source=ledger_author_source()
-WHERE target_cell_id=:target_cell_id
-  AND target_chunk_id=:target_chunk_id
-RETURNING annotation_id;
+## Open a summary
+
+Use the session and the first line from any row above. The numbers in brackets after a quotation are the lines it comes from.
+
+```bash
+flexsql ledger "SELECT note FROM ledger_entries WHERE target_chunk_id = '<session>_<first>'"
 ```
 
-```sql
-DELETE FROM annotations
-WHERE target_cell_id=:target_cell_id
-  AND target_chunk_id=:target_chunk_id
-RETURNING annotation_id, target_cell_id, target_chunk_id;
+## Open the messages
+
+This returns what was said between two lines, whole, with the tool calls left out. A short answer such as "yes" means nothing without the message before it, so start a few lines earlier when you open a landmark.
+
+```bash
+flexsql claude_code <<'EOF'
+SELECT line, type, content
+FROM transcript
+WHERE session_id = '<session>' AND line BETWEEN <first> AND <last> AND content_type = 'text'
+ORDER BY line;
+EOF
 ```
 
-Use bound parameters when the transport supports them; otherwise quote SQL
-literals correctly. Ledger preserves prior versions, authorship, and FTS
-synchronization transactionally. Mutations affect Ledger while canonical target
-content remains in its owning cell.
+What an agent said it did is in its messages. What it really did, and what came back, is in its calls:
 
-## Query and compose
-
-Everything beyond the presets is ordinary SQL:
-
-```sql
-SELECT *
-FROM annotations
-WHERE target_cell_id=:cell_id
-ORDER BY updated_at DESC;
+```bash
+flexsql claude_code <<'EOF'
+SELECT line, name, file_path, is_error, substr(input, 1, 300) AS input, substr(tool_result, 1, 300) AS result
+FROM tool_uses
+WHERE session_id = '<session>' AND line BETWEEN <first> AND <last>
+ORDER BY line;
+EOF
 ```
 
-```sql
-SELECT a.*, k.rank
-FROM keyword(:term) k
-JOIN annotations a ON a.annotation_id=k.id
-ORDER BY k.rank DESC;
+## Pick up earlier work
+
+After a compaction, or when you take over from another agent, read the session's descriptions in order, then its landmarks with their messages whole, newest last. Then run `@recent` for that session, for what came after the last note.
+
+```bash
+flexsql ledger <<'EOF'
+ATTACH 'claude_code' AS cc;
+SELECT * FROM (
+  SELECT t.line, t.type, e.description, t.content AS message
+  FROM ledger_entries AS e
+  JOIN cc.transcript AS t ON t.id = e.target_chunk_id
+  WHERE e.session_id = '<session>' AND e.kind = 'landmark'
+  ORDER BY t.line DESC LIMIT 15)
+ORDER BY line;
+EOF
 ```
 
-```sql
-SELECT *
-FROM annotation_history
-WHERE annotation_id=:annotation_id
-ORDER BY revision;
-```
+## Acting on what you find
 
-Use Flex Meta to attach registered target cells read-only and join exact target
-coordinates to their canonical objects. Expand the seed with `self('SELECT
-...')` when predecessor sessions or other Flex objects should participate in
-the same temporary query world. SQL expresses further selection and
-composition directly.
+A description or a summary is what an agent wrote about a session. Open the message before you act on it, quote it or tell the user it was decided. Check that the words are the user's own: what they pasted is not, and a message that opens by naming a sender came from another agent. Then look at the later descriptions on the same subject, in case they changed their mind.
 
-## Annotation discipline
-
-Annotate decisions, discoveries, corrections, durable preferences, verified
-milestones, and unresolved boundaries that materially help later work. Sparse
-landmarks are more useful than progress narration or copied operational reports.
-
-Write compact observational notes anchored in what the target supports:
-
-- State verified facts crisply.
-- Distinguish observations from interpretations.
-- Keep hypotheses provisional.
-- Preserve meaningful disagreement and uncertainty.
-- Prefer exact source turns or artifacts over opaque tool envelopes.
-- Revise the existing annotation when interpretation changes so one target
-  retains one evolving note and its preserved history.
-
-The annotation is navigation and interpretation. The recovered target remains
-the evidence.
+When the user has already answered your question, act on the answer and quote it.

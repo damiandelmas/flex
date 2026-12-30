@@ -1,6 +1,6 @@
 # Flex Primitives
 
-Public Flex retrieval is built from SQL plus two table functions: `vec_ops()` for semantic retrieval and `keyword()` for exact lexical retrieval. Start every unfamiliar cell with `@orient`, then inspect the schema before composing queries.
+Public Flex retrieval is built from SQL plus two table functions: `vec_ops()` for semantic retrieval and `keyword()` for exact lexical retrieval. Start every unfamiliar database with `@orient`, then inspect the schema before composing queries.
 
 ## Retrieval Pipeline
 
@@ -13,7 +13,7 @@ Every semantic query has three phases:
 Scores are ordinal within one query. Do not compare score magnitude across different token strings.
 
 Graph centrality is relative to the graph that produced it. Rank or percentile
-within one cell is meaningful; a value or threshold copied between cells is not.
+within one database is meaningful; a value or threshold copied between databases is not.
 Candidate-local PageRank (`_local_centrality`) is narrower still: compare it only
 within that one query result.
 
@@ -22,7 +22,7 @@ within that one query result.
 ```sql
 SELECT v.id, v.score, c.content
 FROM vec_ops(
-  'similar:authentication middleware decisions diverse decay:14',
+  'similar:authentication middleware decisions diverse decay:14 pool:20',
   'SELECT id FROM chunks WHERE type = ''file'''
 ) v
 JOIN chunks c ON c.id = v.id
@@ -37,25 +37,26 @@ Common public tokens:
 | token | use |
 | --- | --- |
 | `similar:text` | embed text and rank nearby chunks |
+| `pool:N` | how many rows come back; always give one |
 | `diverse` | return a broader spread of related results |
 | `suppress:text` | downweight an over-dominant theme |
 | `decay:N` | favor newer chunks with an N-day half-life |
-| `centroid` | anchor around the center of a result set |
+| `centroid:id1,id2` | search from the average of these rows |
 
 ## keyword
 
 ```sql
-SELECT k.id, k.rank, k.snippet, c.content
+SELECT k.id, k.score, k.snippet, c.content
 FROM keyword(
   'WebSocketManager',
   'SELECT id FROM chunks WHERE file LIKE ''%.py'''
 ) k
 JOIN chunks c ON c.id = k.id
-ORDER BY k.rank DESC
+ORDER BY k.score DESC
 LIMIT 10;
 ```
 
-Use `keyword()` for exact strings: file names, symbols, error text, IDs, and quoted product terms. It uses the cell's FTS index and accepts an optional SQL pre-filter.
+Use `keyword()` for exact strings: file names, symbols, error text, IDs, and quoted product terms. It uses the database's FTS index and accepts an optional SQL pre-filter.
 
 ## SQL Shape First
 
@@ -75,7 +76,7 @@ Then narrow semantically:
 ```sql
 SELECT v.id, v.score, c.file, substr(c.content, 1, 240) AS preview
 FROM vec_ops(
-  'similar:release checklist and publish boundary',
+  'similar:release checklist and publish boundary pool:20',
   'SELECT id FROM chunks WHERE type = ''file'' AND file LIKE ''%release%'''
 ) v
 JOIN chunks c ON c.id = v.id
@@ -100,7 +101,7 @@ Use semantic retrieval when the wording is unknown:
 ```sql
 SELECT v.id, v.score, c.file, c.section, substr(c.content, 1, 240) AS preview
 FROM vec_ops(
-  'similar:how the publish pipeline prevents leaks',
+  'similar:how the publish pipeline prevents leaks pool:20',
   'SELECT id FROM chunks WHERE type = ''file'''
 ) v
 JOIN chunks c ON c.id = v.id

@@ -6,7 +6,7 @@ Provides stable UUIDs for files that survive moves, renames, and repo relocation
 Uses multiple signals: xattr, content_hash, git-registry, path.
 
 Usage:
-    from identity import FileIdentity
+    from flex.modules.soma.lib.identity.file_identity import FileIdentity
 
     fi = FileIdentity()
     uuid = fi.assign("/path/to/file")    # get or create UUID
@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-# Import repo_identity from soma.identity
+# Import repo_identity from the sibling package
 try:
     from ..repo_identity import RepoIdentity
     HAS_REPO_IDENTITY = True

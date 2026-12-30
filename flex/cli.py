@@ -4,7 +4,7 @@ Flex CLI — flex init + flex search.
 
 pip install getflex
 flex init              # storage + model + MCP wiring
-flex search --cell claude_code "query"    # raw terminal query
+flex search --database claude_code "query"    # raw terminal query
 """
 
 import argparse
@@ -17,6 +17,8 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from flex import portable
 
 FLEX_HOME = Path(os.environ.get("FLEX_HOME", Path.home() / ".flex"))
 CLAUDE_DIR = Path.home() / ".claude"
@@ -86,7 +88,7 @@ def _service_memory_limits(effective_mb: int | None = None) -> dict[str, int]:
         mcp_max = max(1536, min(4096, effective // 4))
         # The common owner includes bounded compiler children and their file
         # cache. Retain the 12.5% lane but don't force an entire multi-repository
-        # build plus live capture into the old capture-only 2GiB ceiling.
+        # build plus live capture into a 2GiB ceiling.
         worker_max = max(768, min(6144, effective // 8))
     return {
         'mcp_max': mcp_max,
@@ -97,10 +99,17 @@ def _service_memory_limits(effective_mb: int | None = None) -> dict[str, int]:
 
 
 def _safe_write(path: Path, content: str):
-    """Write content to path, replacing symlinks with regular files."""
-    if path.is_symlink():
-        path.unlink()
-    path.write_text(content)
+    """Write a file whole, for its owner alone. A link stays a link, and the file it leads to is written."""
+    import tempfile
+    path = Path(os.path.realpath(path))
+    handle, beside = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")      # made readable by its owner only
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(content)
+        os.replace(beside, path)
+    except BaseException:
+        Path(beside).unlink(missing_ok=True)
+        raise
 
 
 # Package data locations (relative to this file)
@@ -207,23 +216,15 @@ def _install_claude_assets(skill_names=None):
             "skills/flex-sessions-codex/",
             "skills/flex-sessions-codex/",
         ),
-        "flex:sessions:goose": (
-            "skills/flex-sessions-goose/",
-            "skills/flex-sessions-goose/",
-        ),
-        "flex:sessions:deepseek": (
-            "skills/flex-sessions-deepseek/",
-            "skills/flex-sessions-deepseek/",
-        ),
         "flex:sessions:pi": (
             "skills/flex-sessions-pi/",
             "skills/flex-sessions-pi/",
         ),
-        "flex:reddit": ("skills/flex-reddit/", "skills/flex-reddit/"),
-        "flex:hn": ("skills/flex-hn/", "skills/flex-hn/"),
-        "flex:github": ("skills/flex-github/", "skills/flex-github/"),
-        "flex:arxiv": ("skills/flex-arxiv/", "skills/flex-arxiv/"),
+        "flex:code": ("skills/flex-code/", "skills/flex-code/"),
+        "flex:wiki": ("skills/flex-wiki/", "skills/flex-wiki/"),
         "flex:ledger": ("skills/flex-ledger/", "skills/flex-ledger/"),
+        "flex:ledger-write": ("skills/flex-ledger-write/", "skills/flex-ledger-write/"),
+        "flex:setup": ("skills/flex-setup/", "skills/flex-setup/"),
     }
 
     skill_mode = os.environ.get("FLEX_SKILL_MODE", "mcp").strip().lower()
@@ -300,7 +301,7 @@ def _install_systemd():
         return False
 
     SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
-    # Earlier development installs split local capture across Pi polling,
+    # Older installs split local capture across Pi polling,
     # event drains, watch reconciliation and semantic/code timers. They must
     # not survive installation of the common owner as competing publishers.
     # Keep unit files as rollback material; don't alter remote API scheduling.
@@ -342,11 +343,9 @@ def _install_systemd():
             "Environment=PYTHONUNBUFFERED=1\n"
             "Environment=MALLOC_ARENA_MAX=2\n"
             "Environment=FLEX_EMBED_SERVICE_ONLY=1\n"
-            # memmap the embedding matrix → file-backed, reclaimable pages.
-            "Environment=FLEX_VEC_MEMMAP=1\n"
             # Size backstops from the lower of host and cgroup memory.  The
             # capture parent is structural; semantic work is separately
-            # admitted and must not inherit a workstation-specific 24G cap.
+            # admitted.
             f"MemoryHigh={memory['worker_high']}M\n"
             f"MemoryMax={memory['worker_max']}M\n"
             "MemorySwapMax=0\n\n"
@@ -363,11 +362,9 @@ def _install_systemd():
             "Restart=always\n"
             "RestartSec=5\n"
             "Environment=PYTHONUNBUFFERED=1\n"
-            # Cap glibc malloc arenas: VectorCache full-matrix rebuilds churn
+            # Cap glibc malloc arenas: full-matrix rebuilds churn
             # large allocations; unbounded arenas fragment and ratchet RSS.
             "Environment=MALLOC_ARENA_MAX=2\n"
-            # memmap the embedding matrix → file-backed, reclaimable pages.
-            "Environment=FLEX_VEC_MEMMAP=1\n"
             f"MemoryHigh={memory['mcp_high']}M\n"
             f"MemoryMax={memory['mcp_max']}M\n"
             "MemorySwapMax=0\n"
@@ -418,6 +415,7 @@ def _install_systemd():
         (["systemctl", "--user", "daemon-reload"], "daemon-reload"),
         (["systemctl", "--user", "enable", "--now", "flex-worker", "flex-mcp", "flex-refresh.timer"], "enable services"),
     ]:
+        portable.forget_starts("flex-worker", "flex-mcp")
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=15)
         except subprocess.CalledProcessError as e:
@@ -427,6 +425,14 @@ def _install_systemd():
             print(f"  [warn] systemd {label}: timeout", file=sys.stderr)
             return False
     return True
+
+
+def _install_windows() -> bool:
+    """Make the scheduled tasks that keep flex running (Windows). Returns True if installed."""
+    if sys.platform != "win32":
+        return False
+    from flex import windows_tasks
+    return windows_tasks.install()
 
 
 def _launchd_domain() -> str:
@@ -477,8 +483,6 @@ def _install_launchd():
         <string>1</string>
         <key>MALLOC_ARENA_MAX</key>
         <string>2</string>
-        <key>FLEX_VEC_MEMMAP</key>
-        <string>1</string>
         <key>FLEX_EMBED_SERVICE_ONLY</key>
         <string>1</string>
     </dict>
@@ -513,8 +517,6 @@ def _install_launchd():
         <string>1</string>
         <key>MALLOC_ARENA_MAX</key>
         <string>2</string>
-        <key>FLEX_VEC_MEMMAP</key>
-        <string>1</string>
     </dict>
 </dict>
 </plist>""",
@@ -557,45 +559,12 @@ def _install_launchd():
     for name, content in _LAUNCHD_PLISTS.items():
         plist_path = LAUNCHD_DIR / name
         label = name.replace(".plist", "")
-        # Check if already loaded — skip bootstrap if so
+        plist_path.write_text(content)
         try:
-            probe = subprocess.run(
-                ["launchctl", "print", f"{domain}/{label}"],
-                capture_output=True, timeout=10,
-            )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as error:
-            print(f"  [warn] launchctl probe {name}: {error}", file=sys.stderr)
+            portable.load_service(domain, label, plist_path)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"  [warn] {name}: {error}", file=sys.stderr)
             installed = False
-            continue
-        already_loaded = probe.returncode == 0
-        if already_loaded:
-            # Update plist in place, kickstart to pick up changes
-            plist_path.write_text(content)
-            if label != "dev.getflex.refresh":
-                try:
-                    result = subprocess.run(
-                        ["launchctl", "kickstart", "-k", f"{domain}/{label}"],
-                        capture_output=True, timeout=10,
-                    )
-                    if result.returncode != 0:
-                        print(f"  [warn] launchctl kickstart {name}: {_command_error(result)}", file=sys.stderr)
-                        installed = False
-                except (FileNotFoundError, subprocess.TimeoutExpired) as error:
-                    print(f"  [warn] launchctl kickstart {name}: {error}", file=sys.stderr)
-                    installed = False
-        else:
-            plist_path.write_text(content)
-            try:
-                result = subprocess.run(
-                    ["launchctl", "bootstrap", domain, str(plist_path)],
-                    capture_output=True, timeout=10,
-                )
-                if result.returncode != 0:
-                    print(f"  [warn] launchctl bootstrap {name}: {_command_error(result)}", file=sys.stderr)
-                    installed = False
-            except (FileNotFoundError, subprocess.TimeoutExpired) as error:
-                print(f"  [warn] launchctl bootstrap {name}: {error}", file=sys.stderr)
-                installed = False
 
     return installed
 
@@ -610,6 +579,19 @@ def _is_port_open(port: int) -> bool:
 
 def _is_worker_alive() -> bool:
     """Check whether this Flex home's worker daemon is alive."""
+    if sys.platform == "win32":
+        # The daemon holds its lock file for as long as it lives.
+        from flex.portable import lock, unlock
+        held = FLEX_HOME / "daemon.lock"
+        if not held.exists():
+            return False
+        with open(held, "a") as handle:
+            try:
+                lock(handle)
+            except BlockingIOError:
+                return True
+            unlock(handle)
+        return False
     pid_file = FLEX_HOME / "worker.pid"
     if pid_file.exists():
         try:
@@ -673,7 +655,6 @@ def _start_services_direct():
 
         service_env = os.environ.copy()
         service_env.setdefault("MALLOC_ARENA_MAX", "2")
-        service_env.setdefault("FLEX_VEC_MEMMAP", "1")
         with open(log_file, "a") as out, open(log_file.with_suffix(".err"), "a") as err:
             proc = subprocess.Popen(
                 cmd,
@@ -770,7 +751,7 @@ def _kill_pid_services():
     # orphans that step 1's PID files no longer point at. SCOPED to THIS
     # FLEX_HOME: a bare `pkill -f` here is system-wide and kills every
     # flex.daemon on the box — any concurrent `flex init`, a test suite, or a
-    # second install — which is the production half of the crash-loop bug. So
+    # second install — and causes crash loops. So
     # we resolve each candidate's effective FLEX_HOME and SIGTERM only on an
     # exact match; anything we can't attribute to this install is left alone.
     patterns = [
@@ -879,14 +860,14 @@ def _resume_services_after_exclusive_work(receipt: dict) -> None:
     for service in receipt.get("stopped", []):
         try:
             if sys.platform == "linux":
-                command = ["systemctl", "--user", "start", service]
+                portable.forget_starts(service)
+                result = subprocess.run(["systemctl", "--user", "start", service], capture_output=True, timeout=20)
+                if result.returncode:
+                    errors.append(f"{service}: {_command_error(result) or 'non-zero exit'}")
             else:
                 label = {"flex-worker": "dev.getflex.worker", "flex-mcp": "dev.getflex.mcp"}[service]
-                command = ["launchctl", "bootstrap", _launchd_domain(), str(LAUNCHD_DIR / f"{label}.plist")]
-            result = subprocess.run(command, capture_output=True, timeout=20)
-            if result.returncode:
-                errors.append(f"{service}: {_command_error(result) or 'non-zero exit'}")
-        except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+                portable.load_service(_launchd_domain(), label, LAUNCHD_DIR / f"{label}.plist")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             errors.append(f"{service}: {error}")
 
     if receipt.get("direct"):
@@ -905,89 +886,20 @@ def _patch_claude_json():
     if CLAUDE_JSON.exists():
         try:
             data = json.loads(CLAUDE_JSON.read_text())
-        except (json.JSONDecodeError, ValueError):
-            backup = CLAUDE_JSON.with_suffix('.json.bak')
-            CLAUDE_JSON.rename(backup)
-            print(f"  [warn] Corrupt {CLAUDE_JSON.name} — backed up to {backup.name}", file=sys.stderr)
-            data = {}
+        except ValueError as error:
+            # Claude Code's own file, with more in it than flex knows. It may be half written: another try is the cure.
+            raise RuntimeError(f"{CLAUDE_JSON} could not be read ({error}); it was left as it is, and the flex tool was not added") from error
     else:
         data = {}
 
     servers = data.setdefault("mcpServers", {})
-    entry = {"type": "http", "url": "http://localhost:7134/mcp/"}
+    from flex import tool_key
+    entry = {"type": "http", "url": "http://localhost:7134/mcp/", **({"headers": shown} if (shown := tool_key.headers()) else {})}
     if "flex" not in servers or servers["flex"] != entry:
         servers["flex"] = entry
         _safe_write(CLAUDE_JSON, json.dumps(data, indent=2) + "\n")
         return True
     return False
-
-
-def _run_enrichment_quiet(conn, progress_cb=None) -> tuple[int, list[str]]:
-    """Run enrichment silently. Returns (cluster_count, failed_step_names)."""
-    import io
-    import contextlib
-
-    try:
-        from flex.modules.claude_code.manage.rebuild_all import (
-            rebuild_warmup_types, reembed_sources, rebuild_source_graph,
-            rebuild_community_labels, rebuild_file_graph, rebuild_delegation_graph,
-        )
-        from flex.modules.claude_code.manage.enrich_summary import run as run_fingerprints
-        from flex.modules.claude_code.manage.enrich_soma_repos import run as _register_soma_repos
-        from flex.modules.claude_code.manage.enrich_repo_project import run as run_repo_project
-        from flex.views import regenerate_views, install_views
-        from flex.manage.install_presets import ensure_cell_presets
-    except ImportError:
-        return 0, []
-
-    failures: list[str] = []
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        for step, fn in [
-            ("warmup types",       lambda: rebuild_warmup_types(conn)),
-            ("source pooling",     lambda: reembed_sources(conn)),
-            ("source graph",       lambda: rebuild_source_graph(conn)),
-            ("file graph",         lambda: rebuild_file_graph(conn)),
-            ("delegation graph",   lambda: rebuild_delegation_graph(conn)),
-            ("fingerprints",       lambda: run_fingerprints(conn)),
-            ("repo registry",      lambda: _register_soma_repos(conn)),
-            ("repo attribution",   lambda: run_repo_project(conn)),
-            ("community labels",   lambda: rebuild_community_labels(conn)),
-        ]:
-            if progress_cb:
-                progress_cb(step)
-            try:
-                fn()
-            except Exception:
-                failures.append(step)
-
-        if progress_cb:
-            progress_cb("query catalog")
-        try:
-            ensure_cell_presets(conn, "claude-code")
-        except Exception:
-            failures.append("query catalog")
-
-        if progress_cb:
-            progress_cb("views")
-        try:
-            for view_dir in _find_view_dirs('claude_code', 'claude-code'):
-                install_views(conn, view_dir)
-            regenerate_views(conn)
-            conn.commit()
-        except Exception:
-            failures.append("views")
-
-    try:
-        row = conn.execute(
-            "SELECT COUNT(DISTINCT community_id) FROM _enrich_source_graph"
-            " WHERE community_id IS NOT NULL"
-        ).fetchone()
-        return (row[0] if row else 0), failures
-    except Exception:
-        return 0, failures
-
-
 
 
 # ── Surface routing ───────────────────────────────────────────────────────
@@ -1068,15 +980,11 @@ def cmd_init(args):
     console.print()
 
     # 0. Pre-flight: check system deps before doing anything
-    _sudo = "" if getattr(os, 'geteuid', lambda: 1)() == 0 else "sudo "
-    _missing_sys = [b for b in ("git",) if not shutil.which(b)]
-    if _missing_sys:
-        console.print("  [yellow]Missing system dependencies — run first:[/yellow]")
+    from flex.setup_steps import git_command, has_git
+    if not has_git():
+        console.print("  [yellow]flex needs git — run first:[/yellow]")
         console.print()
-        if shutil.which("brew"):
-            console.print(f"  [bold]brew install {' '.join(_missing_sys)}[/bold]")
-        else:
-            console.print(f"  [bold]{_sudo}apt install {' '.join(_missing_sys)}[/bold]")
+        console.print(f"  [bold]{git_command()}[/bold]")
         console.print()
         console.print("  Then re-run: [bold]flex init[/bold]")
         console.print()
@@ -1087,6 +995,9 @@ def cmd_init(args):
 
     # 1. Storage
     FLEX_HOME.mkdir(parents=True, exist_ok=True)
+    if not (FLEX_HOME / "registry.db").exists():       # a new flex; one that is here already asks as it did
+        from flex import tool_key
+        tool_key.make()
     (FLEX_HOME / "cells").mkdir(exist_ok=True)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
@@ -1096,20 +1007,21 @@ def cmd_init(args):
             from flex.modules.soma.lib.identity.url_identity import URLIdentity
             from flex.modules.soma.lib.identity.content_identity import ContentIdentity
             FileIdentity(); RepoIdentity(); URLIdentity(); ContentIdentity()
-            from flex.modules.soma.lib.eternity.eternity import Eternity
-            Eternity()
         except ImportError:
             pass  # SOMA optional — keep silent
         except Exception as e:
             print(f"[init] SOMA init: {e}", file=sys.stderr)
+
+    from flex.modules.extension.ledger.install import open_ledger
+    open_ledger().close()
 
     console.print("  storage             [green]ok[/green]")
 
     # 2. Model
     from flex.onnx.fetch import download_model, model_ready
     _model_ok = True
-    _model_not_required = (
-        _module == "filesystem"
+    _model_not_required = _module == "flex-code" or (
+        _module in ("filesystem", "flex-wiki")
         and (
             bool(getattr(args, "no_embed", False))
             or bool(getattr(args, "structural", False))
@@ -1136,14 +1048,14 @@ def cmd_init(args):
 
     # 3. Dispatch to module hook (or print base panel)
     if not _module:
-        _install_claude_assets(("flex", "flex:ledger"))
+        _install_claude_assets(("flex", "flex:ledger", "flex:ledger-write"))
         console.print()
         panel_content = Text()
         panel_content.append("Flex is ready.\n\n", style="cyan")
         panel_content.append("  flex search     ", style="bold")
         panel_content.append("raw terminal query\n", style="dim")
         panel_content.append("For Claude Code session search:\n", style="dim")
-        panel_content.append("  curl -sSL https://getflex.dev/install.sh | bash -s -- claude-code\n", style="bold")
+        panel_content.append("  tell your agent: Set up flex for me: getflex.dev/setup\n", style="bold")
         console.print(Panel(panel_content, padding=(1, 2), highlight=False))
         console.print()
         return
@@ -1160,28 +1072,21 @@ def cmd_init(args):
 
 
 # ============================================================
-# flex hub — cell distribution: view/pull/push/status
+# flex hub — published databases: view, pull
 # ============================================================
 
 def cmd_hub(args):
-    """Dispatch `flex hub <view|pull|push|status>` subcommands.
-
-    `relay` is still dispatchable (undocumented — superseded, retained for
-    compatibility with an existing consumer) but deliberately not listed
-    here or in any help text; see cmd_hub_relay.
-    """
+    """Dispatch `flex hub <view|pull>` subcommands."""
     action = getattr(args, "hub_action", None)
     if action == "view":
         return cmd_hub_view(args)
     if action == "pull":
+        from flex.hub.manifest import _TRUSTED_PUBLIC_KEYS
+        if not _TRUSTED_PUBLIC_KEYS and not args.unsigned:
+            sys.exit("flex hub: the list of published databases carries no signature yet, so nobody but its host vouches for "
+                     "what is pulled. To pull all the same, add --unsigned.")
         return cmd_hub_pull(args)
-    if action == "push":
-        return cmd_hub_push(args)
-    if action == "relay":
-        return cmd_hub_relay(args)
-    if action == "status":
-        return cmd_hub_status(args)
-    print("  Expected one of: view, pull, push, status")
+    print("  Expected one of: view, pull")
 
 
 def cmd_hub_view(args):
@@ -1208,7 +1113,7 @@ _R2_CRED_VARS = ("FLEX_R2_ENDPOINT", "FLEX_R2_ACCESS_KEY", "FLEX_R2_SECRET_KEY")
 
 
 def _guard_r2_credentials():
-    """GUARD 3 — private intent with broken credentials must ABORT, not silently
+    """Private intent with broken credentials must ABORT, not silently
     degrade to the public registry.
 
     FLEX_R2_BUCKET expresses the intent "use the access-controlled registry." If
@@ -1241,7 +1146,7 @@ def _registry_label(authed: bool) -> str:
 
 
 def _fail_on_missing(missing, remote, authed):
-    """GUARD 1 (PRIMARY, env-independent) — a NAMED cell absent from the fetched
+    """A NAMED cell absent from the fetched
     manifest is a loud, named, non-zero failure. Never a silent `continue`.
 
     The invariant: asked for N, wrote 0, exited 0 — never. A pull that changed
@@ -1251,35 +1156,30 @@ def _fail_on_missing(missing, remote, authed):
     if not missing:
         return
     print(
-        f"error: {len(missing)} named cell(s) not in the manifest: "
+        f"error: {len(missing)} named database(s) not in the manifest: "
         + ", ".join(missing),
         file=sys.stderr,
     )
     print(
         f"  resolved registry: {_registry_label(authed)} — "
-        f"{len(remote)} cell(s) available",
+        f"{len(remote)} database(s) available",
         file=sys.stderr,
     )
     if not authed:
         print(
-            "  hint: cells in an access-controlled registry need "
+            "  hint: databases in an access-controlled registry need "
             + " / ".join(_R2_CRED_VARS)
             + ".",
-            file=sys.stderr,
-        )
-        print(
-            "        a systemd EnvironmentFile is NOT loaded by an ssh shell — "
-            "source it explicitly.",
             file=sys.stderr,
         )
     sys.exit(1)
 
 
 def _guard_provenance(cells, local_by_name, authed):
-    """GUARD 2 (PROVENANCE) — never silently cross registries.
+    """Never silently cross registries.
 
     A cell installed from the access-controlled registry (origin='private') must
-    not be resolved against the public one. Guard 1 catches the common case (the
+    not be resolved against the public one. _fail_on_missing catches the common case (the
     private name simply isn't in the public manifest) — but a NAME COLLISION
     defeats it: if a public cell shares a name with a private one, a creds-less
     pull would fetch the public impostor and register it OVER the private cell,
@@ -1301,18 +1201,18 @@ def _guard_provenance(cells, local_by_name, authed):
     if not crossed:
         return
     print(
-        f"error: {len(crossed)} cell(s) were installed from an access-controlled "
+        f"error: {len(crossed)} database(s) were installed from an access-controlled "
         "registry, but this context resolved the public one: " + ", ".join(crossed),
         file=sys.stderr,
     )
     print(
         "  refusing to overwrite them from the public registry — a same-named "
-        "public cell is not the same cell.",
+        "public database is not the same database.",
         file=sys.stderr,
     )
     print(
         "  hint: set " + " / ".join(_R2_CRED_VARS) + " to reach the registry these "
-        "cells came from.",
+        "databases came from.",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -1323,8 +1223,7 @@ def cmd_hub_pull(args):
 
     No arg: pull the named cell(s) unconditionally (install or re-fetch).
     --all: refresh installed cells that are stale vs the remote manifest,
-    optionally filtered to the named cell(s) — this is the folded
-    `cmd_update` behavior, cell-filter fix included.
+    optionally filtered to the named cell(s).
 
     Fails LOUD: a named cell that cannot be resolved is an error with a non-zero
     exit, never a silent skip. See _fail_on_missing / _guard_provenance /
@@ -1338,7 +1237,7 @@ def cmd_hub_pull(args):
     )
     from flex.registry import list_cells, register_cell, CELLS_DIR
 
-    _guard_r2_credentials()                       # GUARD 3 — before any network
+    _guard_r2_credentials()                       # before any network
 
     remote = fetch_manifest()
     cells = list(getattr(args, "cells", None) or [])
@@ -1348,7 +1247,7 @@ def cmd_hub_pull(args):
     local_by_name = {c["name"]: c for c in list_cells()}
 
     if cells:
-        _guard_provenance(cells, local_by_name, authed)   # GUARD 2
+        _guard_provenance(cells, local_by_name, authed)
 
     if getattr(args, "all", False):
         installed = [c for c in local_by_name.values() if c.get("source_url")]
@@ -1363,12 +1262,12 @@ def cmd_hub_pull(args):
                     register_cell(name=name, path=str(dest), source_url=entry.url,
                                   checksum=entry.checksum, origin=origin)
                     print(f"  {name}: updated")
-        # GUARD 1 — a named cell we were asked to refresh but could not resolve.
+        # a named cell we were asked to refresh but could not resolve.
         _fail_on_missing([n for n in cells if n not in remote], remote, authed)
         return
 
     if not cells:
-        print("  Specify cell name(s) to pull, or use --all to refresh installed cells.", file=sys.stderr)
+        print("  Name the database(s) to pull, or use --all to refresh installed ones.", file=sys.stderr)
         sys.exit(1)
 
     for name in cells:
@@ -1380,292 +1279,19 @@ def cmd_hub_pull(args):
                       source_url=entry.url, checksum=entry.checksum, origin=origin, publish=True)
         print(f"  {name}: installed")
 
-    # GUARD 1 (PRIMARY). Cells that DID resolve are installed above — we don't roll
+    # Cells that DID resolve are installed above — we don't roll
     # back good work — but the run still exits non-zero and names what was missed.
     _fail_on_missing([n for n in cells if n not in remote], remote, authed)
 
 
-def cmd_hub_push(args):
-    """Publish cells via the flex.hub push submodule.
-
-    An optional capability, unavailable unless publishing support is
-    installed. Without it, this prints a clear message and exits
-    non-zero instead of tracebacking.
-
-    Note: no --public/--private scope semantics here. Access-scoped
-    serving is out of scope for this CLI.
-    """
-    from flex.hub import _push_api
-
-    _, _, push_all = _push_api()
-    if push_all is None:
-        print("  publishing support is not installed", file=sys.stderr)
-        sys.exit(1)
-
-    cell_names = list(getattr(args, "cells", None) or []) or None
-    try:
-        push_all(cell_names=cell_names, dry_run=getattr(args, "dry_run", False))
-    except EnvironmentError as e:
-        print(f"  {e}", file=sys.stderr)
-        sys.exit(1)
-
-
-def cmd_hub_status(args):
-    """Show relay + publish state."""
-    from argparse import Namespace
-    from rich.console import Console
-
-    console = Console()
-    cmd_hub_relay(Namespace(status=True, stop=False))
-
-    from flex.hub import _push_api
-    _, _, push_all = _push_api()
-    if push_all is not None:
-        console.print("  Publish   [green]available[/green] (publishing support installed)")
-    else:
-        console.print("  Publish   [dim]unavailable[/dim] (publishing support not installed)")
-
-
-def cmd_hub_relay(args):
-    """Toggle remote MCP access.
-
-    Creates or removes ``~/.flex/machine_id`` and restarts services so the
-    MCP server picks up the new state on next startup, exposing a stable
-    remote endpoint that MCP clients can connect to.
-    """
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.text import Text
-
-    console = Console()
-
-    # Superseded, retained for compatibility with an existing consumer,
-    # not advertised.
-    # Dependency check — websockets is not a declared package dependency.
-    try:
-        import websockets  # noqa: F401
-    except ImportError:
-        console.print("  [red]relay requires the websockets package.[/red]")
-        return
-
-    if sys.platform == "win32":
-        console.print("  [yellow]Relay not supported on Windows yet.[/yellow]")
-        console.print("  [dim]Windows uses per-session stdio MCP transport — no persistent service to tunnel.[/dim]")
-        return
-
-    machine_id_path = FLEX_HOME / "machine_id"
-    flag_path = FLEX_HOME / "relay_enabled"
-
-    # Inline relay-state check keeps this command self-contained.
-    def _enabled() -> bool:
-        if flag_path.exists():
-            return True
-        # Migration: old installs used machine_id presence as the signal
-        if machine_id_path.exists():
-            try:
-                flag_path.touch()
-            except OSError:
-                return False
-            return True
-        return False
-
-    # --status: show current state
-    if getattr(args, 'status', False):
-        if _enabled() and machine_id_path.exists():
-            mid = machine_id_path.read_text().strip()
-            console.print(f"  Relay [green]active[/green]")
-            console.print(f"  Endpoint: https://{mid}.getflex.dev/sse")
-        else:
-            console.print("  Relay [dim]disabled[/dim]")
-        return
-
-    # --stop: drop the flag, preserve machine_id, restart services
-    # machine_id persists so the claude.ai Connector URL stays stable
-    # across toggle cycles.
-    if getattr(args, 'stop', False):
-        if not flag_path.exists():
-            console.print("  Relay already disabled")
-            return
-        flag_path.unlink()
-        _kill_pid_services()
-        _start_services_direct()
-        console.print("  Relay [green]disabled[/green]")
-        console.print("  [dim]Services restarted (localhost-only mode)[/dim]")
-        return
-
-    # Default: enable relay
-    FLEX_HOME.mkdir(parents=True, exist_ok=True)
-    if not machine_id_path.exists():
-        import uuid
-        machine_id_path.write_text(uuid.uuid4().hex[:8])
-    flag_path.touch()
-
-    mid = machine_id_path.read_text().strip()
-    url = f"https://{mid}.getflex.dev/sse"
-
-    # Restart services so MCP picks up the new machine_id and opens the WS
-    _kill_pid_services()
-    _start_services_direct()
-    time.sleep(2)  # allow WS handshake
-
-    # Health check — poll /health endpoint (up to 10s)
-    connected = False
-    try:
-        import urllib.request
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            try:
-                with urllib.request.urlopen(
-                    f"https://{mid}.getflex.dev/health", timeout=3
-                ) as resp:
-                    data = json.loads(resp.read())
-                    if data.get("flex_connected", False):
-                        connected = True
-                        break
-            except Exception:
-                pass
-            time.sleep(1)
-    except Exception:
-        pass
-
-    status_line = Text()
-    if connected:
-        status_line.append("connected", style="green")
-    else:
-        status_line.append("waiting for connection...", style="yellow")
-
-    panel_content = Text()
-    panel_content.append("Cloud access enabled\n\n", style="cyan")
-    panel_content.append(f"Endpoint    {url}\n", style="bold")
-    panel_content.append("Status      ")
-    panel_content.append_text(status_line)
-    panel_content.append("\n\n")
-    panel_content.append("Paste into claude.ai → Settings → MCP:\n", style="dim")
-    panel_content.append(f"  {url}\n", style="bold")
-    panel_content.append("\nDisable: ", style="dim")
-    panel_content.append("flex relay --stop", style="dim")
-    console.print(Panel(panel_content, padding=(1, 2), highlight=False))
-    console.print()
-
-
-def cmd_relay(args):
-    """Thin top-level `flex relay` alias for `flex hub relay`.
-
-    `flex hub relay` is the canonical form; this alias is kept because an
-    existing consumer references the top-level `flex relay` command directly.
-    """
-    return cmd_hub_relay(args)
-
-
-def _format_results(result_json: str, as_json: bool = False) -> str:
-    """Format query results for terminal output."""
-    if as_json:
-        return result_json
-
-    data = json.loads(result_json)
-    if isinstance(data, dict) and "error" in data:
-        return f"Error: {data['error']}"
-    if not isinstance(data, list) or len(data) == 0:
-        return "No results."
-
-    # Simple table format
-    keys = list(data[0].keys())
-    # Compute column widths
-    widths = {k: len(k) for k in keys}
-    for row in data:
-        for k in keys:
-            val = str(row.get(k, ""))
-            if len(val) > 80:
-                val = val[:77] + "..."
-            widths[k] = max(widths[k], len(val))
-
-    # Cap total width
-    lines = []
-    header = "  ".join(k.ljust(widths[k]) for k in keys)
-    lines.append(header)
-    lines.append("  ".join("-" * widths[k] for k in keys))
-    for row in data:
-        vals = []
-        for k in keys:
-            val = str(row.get(k, ""))
-            if len(val) > 80:
-                val = val[:77] + "..."
-            vals.append(val.ljust(widths[k]))
-        lines.append("  ".join(vals))
-
-    return "\n".join(lines)
-
-
 def cmd_search(args):
-    """Execute through the same target-capable query kernel as MCP."""
-    query = args.query
-    if query.startswith('!'):
-        query = query[1:].lstrip()
-
-    if not getattr(args, "direct", False):
-        result = _query_via_local_service(args.cell, query)
-        if result is not None:
-            print(result)
-            return
-
-    # Lazy import — direct mode is a diagnostic/fallback path.  Semantic
-    # direct queries may build process-local model/cache state; the normal CLI
-    # route reuses the long-lived local service instead.
+    """Hand the query to flexSQL through the flex tool's own function."""
     from flex.mcp_server import _execute_cell_query
-    print(_execute_cell_query(args.cell, query))
 
-
-def _query_via_local_service(cell: str, query: str) -> str | None:
-    """Return kernel JSON from the local service, or None if it is absent.
-
-    Only connection refusal and an older server without `/query` permit direct
-    fallback.  A timeout is ambiguous for Ledger mutations and must never
-    cause the CLI to execute the same operation a second time.
-    """
-    import socket
-    import urllib.error
-    import urllib.request
-
-    runtime_keys = (
-        "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
-        "FLEX_RUNTIME_SESSION_ID", "FLEX_RUNTIME_PROVIDER",
-    )
-    payload = {
-        "cell": cell,
-        "query": query,
-        "runtime_environ": {
-            key: os.environ[key] for key in runtime_keys if os.environ.get(key)
-        },
-    }
-    request = urllib.request.Request(
-        "http://127.0.0.1:7134/query",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=35) as response:
-            decoded = json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 405):
-            return None
-        try:
-            detail = json.loads(exc.read())
-        except Exception:
-            detail = {"error": f"local query service returned HTTP {exc.code}"}
-        return json.dumps(detail)
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, ConnectionRefusedError):
-            return None
-        raise RuntimeError(f"local query service unavailable: {exc.reason}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise RuntimeError(
-            "local query timed out; result is unknown and was not retried"
-        ) from exc
-
-    if not isinstance(decoded, dict) or not isinstance(decoded.get("result"), str):
-        raise RuntimeError("local query service returned an invalid response")
-    return decoded["result"]
+    notices: list[str] = []
+    print(_execute_cell_query(args.cell, args.query, notices=notices))
+    for notice in notices:
+        print(notice, file=sys.stderr)
 
 
 # ============================================================
@@ -1673,27 +1299,6 @@ def _query_via_local_service(cell: str, query: str) -> str | None:
 # ============================================================
 
 from flex.modules.specs import asset_modules_for, enrichment_stubs_from, normalize_cell_type, stock_subdirs
-
-
-def _find_view_dir(cell_name: str, cell_type: str | None) -> Path | None:
-    """Resolve the curated view directory for a cell.
-
-    ~/.flex/views/ takes precedence (user library — editable, git-tracked).
-    Falls back to module stock/views/ (auto-discovered from PKG_ROOT/modules/).
-    No hardcoded module list — any module with stock/views/ is found.
-    """
-    key = cell_type or cell_name
-    for module_name in asset_modules_for(key, "views_from") or [normalize_cell_type(key) or key]:
-        user_dir = Path.home() / '.flex' / 'views' / module_name
-        if user_dir.exists() and any(user_dir.glob('*.sql')):
-            return user_dir
-
-        stock_dirs = stock_subdirs(module_name, "views_from", "views")
-        stock = stock_dirs[0] if stock_dirs else None
-        if stock is not None:
-            return stock
-
-    return None
 
 
 def _find_view_dirs(cell_name: str, cell_type: str | None) -> list[Path]:
@@ -1774,7 +1379,7 @@ def cmd_sync(args):
 
     cells = list_cells()
     if not cells and args.cell is not None:
-        print("No cells registered. Run 'flex init' first.")
+        print("No databases registered. Run 'flex init' first.")
         return
 
     target = args.cell  # None = all cells
@@ -1805,7 +1410,7 @@ def cmd_sync(args):
             record_failure("query catalogs", f"{name}: {error}")
     # ---- Phase 2: Cell sync (stubs + curated views + auto views + FTS5) ----
     print()
-    print("[2/5] Cell sync")
+    print("[2/5] Database sync")
     for cell in cells:
         name = cell['name']
         if target and name != target:
@@ -1830,6 +1435,10 @@ def cmd_sync(args):
             for view_dir in _find_view_dirs(name, cell_type):
                 install_views(conn, view_dir)
 
+            # Claude Code's own views, as its worker installs them
+            from flex.modules.claude_code.compile.worker import install_native_views
+            install_native_views(conn, force=True)
+
             # Auto views
             regenerate_views(conn)
             conn.commit()
@@ -1847,7 +1456,7 @@ def cmd_sync(args):
                 print(f"  {name}: ok")
         except Exception as e:
             print(f"  {name}: FAILED ({e})")
-            record_failure("cell sync", f"{name}: {e}")
+            record_failure("database sync", f"{name}: {e}")
         finally:
             if conn:
                 try:
@@ -1885,10 +1494,11 @@ def cmd_sync(args):
                 record_failure("services", f"systemd unit update: {e}")
 
         for service in ["flex-worker", "flex-mcp"]:
+            portable.forget_starts(service)
             try:
                 subprocess.run(
                     ["systemctl", "--user", "restart", service],
-                    check=True, capture_output=True, timeout=10,
+                    check=True, capture_output=True, timeout=100,
                 )
                 print(f"  {service}: restarted")
             except subprocess.CalledProcessError as e:
@@ -1900,6 +1510,10 @@ def cmd_sync(args):
                 record_failure("services", f"{service}: restart timed out")
             except FileNotFoundError:
                 print(f"  {service}: SKIP (systemctl not found)")
+
+    elif sys.platform == "win32":
+        if not _install_windows():
+            record_failure("services", "scheduled tasks were not all made")
 
     elif sys.platform == "darwin":
         worker_plist = LAUNCHD_DIR / "dev.getflex.worker.plist"
@@ -1927,20 +1541,10 @@ def cmd_sync(args):
         else:
             # Kill any PID-managed processes before launchd takes over
             _kill_pid_services()
-            uid = os.getuid()
             for label in ["dev.getflex.worker", "dev.getflex.mcp"]:
                 try:
-                    result = subprocess.run(
-                        ["launchctl", "kickstart", "-k",
-                         f"user/{uid}/{label}"],
-                        capture_output=True, timeout=10,
-                    )
-                    if result.returncode:
-                        detail = _command_error(result) or "non-zero exit"
-                        print(f"  {label}: FAILED ({detail})")
-                        record_failure("services", f"{label}: {detail}")
-                    else:
-                        print(f"  {label}: restarted")
+                    portable.load_service(_launchd_domain(), label, LAUNCHD_DIR / f"{label}.plist")
+                    print(f"  {label}: restarted")
                 except Exception as e:
                     print(f"  {label}: FAILED ({e})")
                     record_failure("services", f"{label}: {e}")
@@ -2028,19 +1632,6 @@ def cmd_sync(args):
 # ============================================================
 # flex remove
 # ============================================================
-
-def _human_size(n: int) -> str:
-    """Format bytes as human-readable."""
-    if n < 1024:
-        return f"{n}B"
-    elif n < 1048576:
-        return f"{n / 1024:.0f}KB"
-    elif n < 1073741824:
-        return f"{n / 1048576:.0f}MB"
-    return f"{n / 1073741824:.1f}GB"
-
-
-
 
 def cmd_remove(args):
     """Delete and unregister a cell."""
@@ -2261,7 +1852,7 @@ def cmd_status(args):
 
     cells = list_cells()
     if not cells:
-        print("No cells registered. Run 'flex init' first.")
+        print("No databases registered. Run 'flex init' first.")
         return
 
     # Default user-facing status shows only discoverable cells. Operator/debug
@@ -2364,7 +1955,7 @@ def cmd_status(args):
     overdue = sum(1 for c in cells if classify_refresh_state(c)['refresh_overdue'])
     due = sum(1 for c in cells if classify_refresh_state(c)['refresh_due'])
     print(
-        f"\n{len(cells)} cells ({total_refresh} refresh, {total_watch} watch, "
+        f"\n{len(cells)} databases ({total_refresh} refresh, {total_watch} watch, "
         f"{due} due, {overdue} overdue, {stale} stale-running, {errors} errors)"
     )
 
@@ -2374,12 +1965,16 @@ def cmd_serving(args):
     import sqlite3 as _sqlite3
     from flex import registry
     from flex.retrieve import serving_store
-    store = registry.resolve_cell("v256")
-    if store is None:
+    inside = bool(getattr(args, "inside", False))
+    store = registry.resolve_cell("v256") if not inside else None
+    if store is None and not inside:
         print("No serving store is registered (v256).")
         raise SystemExit(1)
-    store = str(store)
+    store = str(store) if store else None
     names = list(args.cells or [])
+    if inside and not names:
+        print("--inside needs the databases to build inside (their tables then live in the database itself).")
+        raise SystemExit(1)
     if not names:
         with _sqlite3.connect(f"file:{store}?mode=ro", uri=True) as probe:
             keys = [r[0] for r in probe.execute("SELECT key FROM _meta WHERE key LIKE '%:source'")]
@@ -2392,9 +1987,16 @@ def cmd_serving(args):
             print(f"{name}: not registered"); failed += 1; continue
         try:
             if args.action == "build":
-                print(json.dumps(serving_store.build(store, str(path), name)))
+                print(json.dumps(serving_store.build(str(path) if inside else store, str(path), name, inside=inside)))
             elif args.action == "apply":
-                print(json.dumps(serving_store.apply(store, str(path), name)))
+                print(json.dumps(serving_store.apply(str(path) if inside else store, str(path), name, inside=inside)))
+            elif inside:
+                with _sqlite3.connect(f"file:{path}?mode=ro", uri=True) as c:
+                    served = c.execute("SELECT count(*) FROM _srv").fetchone()[0]
+                    embedded = c.execute("SELECT count(*) FROM _raw_chunks WHERE embedding IS NOT NULL").fetchone()[0]
+                    gen = c.execute("SELECT value FROM _srv_meta WHERE key='_srv:generation'").fetchone()
+                print(json.dumps({"cell": name, "served": served, "embedded": embedded,
+                                  "generation": gen[0] if gen else None, "inside": True}))
             else:
                 t = serving_store.table_name(name)
                 with _sqlite3.connect(f"file:{store}?mode=ro", uri=True) as s, \
@@ -2409,14 +2011,6 @@ def cmd_serving(args):
     if failed:
         raise SystemExit(1)
 
-
-def cmd_warm(args):
-    """Retired: similarity is scored by SQL over the serving store, and the
-    service holds no vector caches, so there is nothing to warm. The Registry's
-    prewarm column is kept for older readers and has no effect."""
-    del args
-    print("flex warm has no effect: queries score by SQL over the serving store "
-          "and nothing is held in memory or warmed at startup.")
 
 def cmd_reembed(args):
     """Convert cell(s) onto the standard (Nomic) embedding model.
@@ -2440,7 +2034,7 @@ def cmd_reembed(args):
         for n in names:
             path = registry.resolve_cell(n)
             if path is None:
-                print(f"{n}: ERROR — unknown cell")
+                print(f"{n}: ERROR — unknown database")
                 had_error = True
                 continue
             targets.append((n, path))
@@ -2448,7 +2042,7 @@ def cmd_reembed(args):
         targets = [(c['name'], Path(c['path'])) for c in registry.list_cells()]
 
     if not targets:
-        print("No cells to reembed.")
+        print("No databases to reembed.")
         if had_error:
             raise SystemExit(1)
         return
@@ -2493,10 +2087,40 @@ def cmd_reembed(args):
         raise SystemExit(1)
 
 
+def cmd_settings(args):
+    from flex import settings
+    from flex.registry import _open_registry
+    _open_registry().close()        # the tables are there before anything is said of them
+    if args.action == "export":
+        print(settings.export(), end="")
+        return
+    if args.action == "set":
+        if args.name not in settings.NAMES or args.value is None:
+            sys.exit(f"flex settings set NAME VALUE; the names are {', '.join(settings.NAMES)}")
+        try:
+            value = json.loads(args.value)
+        except ValueError:
+            value = args.value
+        if settings.NAMES[args.name].type == "array" and not isinstance(value, list):
+            value = [part.strip() for part in args.value.split(",") if part.strip()]
+        try:
+            settings.put(args.name, value, args.database)
+        except sqlite3.Error as error:
+            sys.exit(f"flex settings: {error}")
+        print(f"{args.name} for {args.database}: {json.dumps(value, ensure_ascii=False)}")
+        return
+    rows = settings._rows()
+    for name, setting in settings.NAMES.items():
+        print(f"{name} ({setting.type}): {setting.description}")
+        for (database, _), value in sorted(r for r in rows.items() if r[0][1] == name):
+            print(f"    {database}: {json.dumps(value, ensure_ascii=False)}")
+    print("\nTo change one: flex settings set NAME VALUE [--database NAME]")
+
+
 def cmd_health(args):
     """Show compact operational health."""
     from flex.health import (
-        refresh_problems, refresh_summary, watch_problems, watch_summary, watcher_summary,
+        module_problems, not_followed, refresh_problems, refresh_summary, watch_problems, watch_summary, watcher_summary,
     )
     from flex.registry import list_cells
     import json
@@ -2523,6 +2147,8 @@ def cmd_health(args):
         "watch": watch,
         "watcher": watcher,
         "problems": problems,
+        "not_followed": not_followed(),
+        "modules": module_problems(),
     }
 
     if args.json:
@@ -2531,12 +2157,16 @@ def cmd_health(args):
 
     print(f"status: {summary['status']}")
     print(
-        f"refresh: {refresh['refresh_cells']} cells, {refresh['problems']} problems, "
+        f"refresh: {refresh['refresh_cells']} databases, {refresh['problems']} problems, "
         f"{refresh['due']} due, {refresh['stale_running']} stale-running, "
         f"{refresh['overdue']} overdue, {refresh['errors']} errors"
     )
     print(f"watcher (claude_code): {watcher['status']}"
           + (f" — {watcher['reason']}" if watcher.get('reason') else ""))
+    for message in summary["not_followed"]:
+        print(f"not followed: {message}")
+    for module in summary["modules"]:
+        print(f"module {module['module']}: {module['reason']}")
     if not problems:
         return
     print()
@@ -2568,8 +2198,8 @@ def _gnu_flex_proxy():
 
     # Our commands — definitely not GNU flex
     our_commands = {
-        "init", "search", "sync", "remove", "status", "health",
-        "module", "relay", "hub", "index", "warm", "reembed", "edges", "soma", "serving",
+        "sql", "algebra", "init", "search", "sync", "remove", "status", "health",
+        "module", "hub", "index", "reembed", "edges", "soma", "serving",
         "-h", "--help",
     }
     if argv[0] in our_commands:
@@ -2652,14 +2282,41 @@ def _rewrite_legacy_index_command(argv: list[str]) -> list[str]:
     if argv and argv[0] == "index":
         print(
             "`flex index PATH` is now `flex compile PATH`; "
-            "@index is reserved for navigational cell projections.",
+            "@index is reserved for navigational database projections.",
             file=sys.stderr,
         )
         return ["compile", *argv[1:]]
     return argv
 
 
+def _ask(argv: list[str]) -> None:
+    """flex sql DATABASE "…" and flex algebra DATABASE "…": the launcher answers, in place of this process."""
+    from flex.flexsql import LAUNCHER, command
+    if not LAUNCHER.is_file():
+        sys.exit(f"flexSQL is not installed at {LAUNCHER}")
+    line = [*command(), "-header", *(["-algebra"] if argv[0] == "algebra" else []), *argv[1:]]
+    if sys.platform == "win32":
+        # Windows has no replacing of one process by another: run it and pass its exit on.
+        sys.exit(subprocess.call(line))
+    os.execv(line[0], line)
+
+
+def _in_utf8() -> None:
+    """Windows reads and writes text in an old code page unless told otherwise, and a session holds any text at all."""
+    if sys.platform == "win32" and not sys.flags.utf8_mode:
+        sys.exit(subprocess.call([sys.executable, "-m", "flex.cli", *sys.argv[1:]], env={**os.environ, "PYTHONUTF8": "1"}))
+
+
 def main():
+    _in_utf8()
+    if sys.argv[1:2] in (["sql"], ["algebra"]) and len(sys.argv) > 2 and sys.argv[2] not in ("-h", "--help"):
+        _ask(sys.argv[1:])
+    if sys.argv[1:2] == ["setup"]:
+        from flex.setup_steps import main as setup
+        sys.exit(setup(sys.argv[2:]))
+    if sys.argv[1:2] == ["first-history"]:
+        from flex.first_history import main as first_history
+        sys.exit(first_history(sys.argv[2:]))
     _gnu_flex_proxy()
     from flex.registry import load_plugins
     load_plugins()
@@ -2678,7 +2335,7 @@ def main():
     elif raw_argv and raw_argv[0] in {"context", "sessions", "memory"}:
         print(
             f"`flex {raw_argv[0]}` project commands are deprecated.\n"
-            "Use the Flex MCP tool for agent retrieval, or `flex search --cell <name> <query>` for raw CLI debugging.",
+            "Use the Flex MCP tool for agent retrieval, or `flex search --database <name> <query>` for raw CLI debugging.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -2696,33 +2353,33 @@ def main():
     # flex init — dispatcher; each installable module registers its own flags
     _install_modules = _discover_install_modules()
     _module_help_lines = []
-    for _name in sorted(_install_modules):
+    # filesystem and obsidian still work for the databases built on them; flex-code
+    # and flex-wiki are the two a person chooses between.
+    _offered = [_n for _n in sorted(_install_modules) if _n not in ("filesystem", "obsidian")]
+    for _name in _offered:
         _sum = _install_modules[_name]['summary']
         _module_help_lines.append(f"{_name}: {_sum}" if _sum else _name)
     _module_help = (
-        "Module to install. Surface verbs: "
-        "filesystem --path PATH (mixed Markdown/code/text, embedded by default; "
-        "add --obsidian or --no-embed). Compatibility aliases: "
-        + (", ".join(sorted(_install_modules)) or "(none)")
+        "What to add: " + (", ".join(_offered) or "(none)")
     )
     _surface_help_lines = [
-        "filesystem: compile a mixed folder into one watched Nomic cell",
-        "  add --obsidian for vault semantics; add --no-embed for structural-only",
+        "flex-code --path /path/to/repo      what calls this, what breaks if it changes",
+        "flex-wiki --path /path/to/folder    what is written about something, where it sits, what links to it",
     ]
     init_p = sub.add_parser(
         "init",
         help="Initialize flex (base or with a module)",
         description="Initialize flex. Without --module, installs base flex.\n\n"
-                    "Surface verbs:\n  " + "\n  ".join(_surface_help_lines) + "\n\n"
+                    "Repositories and folders of Markdown (experimental):\n  " + "\n  ".join(_surface_help_lines) + "\n\n"
                     "Installable modules:\n  " + "\n  ".join(_module_help_lines),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     init_p.add_argument("--module", default=None, help=_module_help)
     # --embed is a one-cycle compatibility no-op: embedding is now the default.
     init_p.add_argument("--embed", action="store_true",
-                        help="filesystem: compatibility no-op (embeddings are the default)")
+                        help="flex-wiki: does nothing now (vectors are the default)")
     init_p.add_argument("--no-embed", action="store_true",
-                        help="filesystem: disable semantic vectors; keep identical structure")
+                        help="flex-wiki: no vectors, so search by words only")
     for _entry in _install_modules.values():
         _reg = getattr(_entry['module'], 'register_args', None)
         if callable(_reg):
@@ -2732,18 +2389,19 @@ def main():
                 print(f"[cli] register_args({_entry['folder']}) failed: {_e}", file=sys.stderr)
 
     # flex search — direct SQL/preset access to one registered cell
-    search_p = sub.add_parser("search", help="Query a registered Flex cell")
+    sub.add_parser("setup", help="The steps of setting flex up, one JSON answer each: flex setup look")
+    sub.add_parser("sql", help='Ask a database in SQL: flex sql claude_code "SELECT …", or @orient')
+    if (Path(os.environ.get("FLEX_HOME", Path.home() / ".flex")) / "algebra.path").is_file():
+        sub.add_parser("algebra", help="Ask a database in the query algebra: flex algebra claude_code '…', or @orient")
+    search_p = sub.add_parser("search", help="Query a registered Flex database")
     search_p.add_argument("query", help="SQL query, @preset, or vec_ops expression")
-    search_p.add_argument("--cell", default="claude_code", help="Cell to query (default: claude_code)")
+    search_p.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default="claude_code", help="Database to query (default: claude_code)")
     search_p.add_argument("--json", action="store_true", help="Output raw JSON")
-    search_p.add_argument(
-        "--direct", action="store_true",
-        help="Bypass the local service (may build process-local semantic state)",
-    )
+    search_p.add_argument("--direct", action="store_true", help=argparse.SUPPRESS)  # callers still pass it; there is one way
 
     # flex sync
     sync_p = sub.add_parser("sync", help="Bring code, data, and services into parity")
-    sync_p.add_argument("--cell", default=None, help="Sync specific cell only (default: all)")
+    sync_p.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default=None, help="Sync specific database only (default: all)")
     sync_p.add_argument("--full", action="store_true", help="Also rebuild enrichments (~2min)")
 
     # flex module — local external module management
@@ -2766,77 +2424,43 @@ def main():
     soma_sub = soma_p.add_subparsers(dest="soma_action")
     soma_backfill_p = soma_sub.add_parser(
         "backfill-identity",
-        help="Stamp _edges_fs_identity on existing cells without a rebuild",
+        help="Stamp _edges_fs_identity on existing databases without a rebuild",
     )
-    soma_backfill_p.add_argument("--cell", default=None,
-                                  help="Only this cell (default: all registered cells)")
+    soma_backfill_p.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default=None,
+                                  help="Only this database (default: all registered databases)")
     soma_backfill_p.add_argument("--dry-run", action="store_true",
-                                  help="Report per-cell coverage only, write nothing")
+                                  help="Report per-database coverage only, write nothing")
 
     edges_p = sub.add_parser("edges", help="Edge-table maintenance utilities")
     edges_sub = edges_p.add_subparsers(dest="edges_action")
     edges_dedupe_p = edges_sub.add_parser(
         "dedupe",
-        help="Dedupe _edges_source / _edges_delegations on existing cells (fixes stale duplicate rows)",
+        help="Dedupe _edges_source / _edges_delegations on existing databases (fixes stale duplicate rows)",
     )
-    edges_dedupe_p.add_argument("--cell", default=None,
-                                 help="Only this cell (default: all registered cells)")
+    edges_dedupe_p.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default=None,
+                                 help="Only this database (default: all registered databases)")
     edges_dedupe_p.add_argument("--dry-run", action="store_true",
                                  help="Report counts only, write nothing")
     edges_dedupe_p.add_argument("--vacuum", action="store_true",
-                                 help="VACUUM cells that were actually deduped")
+                                 help="VACUUM databases that were actually deduped")
 
-    # flex hub — view/pull/push cells + status (two-level dispatch,
+    # flex hub — view and pull (two-level dispatch,
     # mirroring the `soma`/`module` groups above)
-    hub_p = sub.add_parser("hub", help="Browse, pull, and publish cells")
-    # metavar override hides the undocumented `relay` choice (below) from the
-    # `flex hub --help` choices summary entirely — hub_action has no plugin
-    # extensibility, so a static list here is safe (unlike the top-level parser).
-    hub_sub = hub_p.add_subparsers(dest="hub_action", metavar="{view,pull,push,status}")
+    hub_p = sub.add_parser("hub", help="Browse and pull published databases")
+    hub_sub = hub_p.add_subparsers(dest="hub_action")
 
-    hub_view_p = hub_sub.add_parser("view", help="List remote cells and local sync status")
+    hub_view_p = hub_sub.add_parser("view", help="List remote databases and local sync status")
     hub_view_p.add_argument("--json", action="store_true", help="Machine-readable output")
 
     hub_pull_p = hub_sub.add_parser(
         "pull",
-        help="Install cell(s), or refresh stale installed cells with --all",
+        help="Install database(s), or refresh stale installed databases with --all",
     )
-    hub_pull_p.add_argument("cells", nargs="*", help="Cell name(s) to pull/refresh")
+    hub_pull_p.add_argument("cells", nargs="*", metavar="DATABASE", help="Database name(s) to pull/refresh")
+    hub_pull_p.add_argument("--unsigned", action="store_true", help="Pull although the list is not signed")
     hub_pull_p.add_argument("--all", action="store_true",
-                            help="Refresh all stale installed cells (filtered to any named cells)")
+                            help="Refresh all stale installed databases (filtered to any named databases)")
 
-    hub_push_p = hub_sub.add_parser(
-        "push",
-        help="Publish cell(s) (requires publishing support to be installed)",
-    )
-    hub_push_p.add_argument("cells", nargs="*", help="Cell name(s) to push")
-    hub_push_p.add_argument("--all", action="store_true", help="Push all configured cells")
-    hub_push_p.add_argument("--dry-run", action="store_true", help="Show what would be uploaded")
-
-    # relay is superseded and slated for retirement. Kept dispatchable (not
-    # removed — an existing consumer still calls this form) but not
-    # advertised: no help text (omitted from the detailed listing) and
-    # excluded from hub_sub's choices metavar above (omitted from the
-    # summary line too).
-    hub_relay_p = hub_sub.add_parser("relay")
-    hub_relay_p.add_argument("--stop", action="store_true",
-                             help="Disable relay and restart services")
-    hub_relay_p.add_argument("--status", action="store_true",
-                             help="Show current relay URL if enabled")
-
-    hub_status_p = hub_sub.add_parser("status", help="Show hub connection + publish state")
-
-    # flex relay — thin top-level alias for `flex hub relay` (kept because an
-    # existing consumer references this form directly). Superseded; no help
-    # text so it's absent from the detailed top-level listing (the top-level
-    # parser takes plugin-registered commands too, so unlike hub_sub it can't
-    # safely use a static metavar override — the bare name may still appear
-    # in the top-level choices summary, but with zero description).
-    relay_p = sub.add_parser("relay")
-    relay_p.add_argument("--stop", action="store_true",
-                         help="Disable relay and restart services")
-    relay_p.add_argument("--status", action="store_true",
-                         help="Show current relay URL if enabled")
 
     # Plugin commands — modules register their own subcommands via hooks
     from flex.registry import get_hook
@@ -2845,34 +2469,37 @@ def main():
         _register_commands(sub)
 
     # flex status
-    stat_p = sub.add_parser("status", help="Show cell health and refresh status")
+    stat_p = sub.add_parser("status", help="Show database health and refresh status")
     stat_p.add_argument("--json", action="store_true", help="Machine-readable output")
-    stat_p.add_argument("--all", action="store_true", help="Include unlisted cells")
+    stat_p.add_argument("--all", action="store_true", help="Include unlisted databases")
     stat_p.add_argument("--problems", action="store_true", help="Only show refresh lifecycle problems")
 
     # flex health
     health_p = sub.add_parser("health", help="Show operational health summary")
     health_p.add_argument("--json", action="store_true", help="Machine-readable output")
-    health_p.add_argument("--all", action="store_true", help="Include unlisted cells")
+    health_p.add_argument("--all", action="store_true", help="Include unlisted databases")
+
+    # flex settings — rows of the registry; changed in SQL, exported here
+    settings_p = sub.add_parser("settings", help="Show flex's settings, or export them as SQL")
+    settings_p.add_argument("action", nargs="?", choices=["show", "set", "export"], default="show",
+                            help="set: change one; export: the statements that make the same settings on another computer")
+    settings_p.add_argument("name", nargs="?")
+    settings_p.add_argument("value", nargs="?", help="as JSON, or plain words; names of a list with commas between them")
+    settings_p.add_argument("--database", default="*", help="for one database; without it, for all of flex")
 
     # flex serving — the serving store every similarity statement scores
-    serving_p = sub.add_parser("serving", help="Build, update or check cells' tables in the serving store")
+    serving_p = sub.add_parser("serving", help="Build, update or check databases' tables in the serving store")
     serving_p.add_argument("action", choices=["build", "apply", "status"],
                            help="build: write from scratch; apply: update from the change log; status: compare counts")
-    serving_p.add_argument("cells", nargs="*", help="Cell names (none = every table the store holds)")
-
-    # flex warm — retired; nothing is warmed
-    warm_p = sub.add_parser("warm", help="Retired: similarity holds no warm state")
-    warm_p.add_argument("cells", nargs="*", help="Cell names to toggle (none = show current warm-set)")
-    warm_p.add_argument("--off", action="store_true", help="Mark the named cells lazy (load on first query)")
-    warm_p.add_argument("--only", action="store_true", help="Warm ONLY the named cells; mark all others lazy")
-    warm_p.add_argument("--restart", action="store_true", help="Restart flex-mcp to apply now")
+    serving_p.add_argument("cells", nargs="*", metavar="DATABASE", help="Database names (none = every table the store holds)")
+    serving_p.add_argument("--inside", action="store_true",
+                           help="keep the tables inside each database itself instead of the serving store file")
 
     # flex reembed — convert cell(s) onto the standard (Nomic) embedding model
     reembed_p = sub.add_parser(
         "reembed",
-        help="Convert cell(s) onto the standard embedding model (copy-then-atomic-swap)")
-    reembed_p.add_argument("cells", nargs="*", help="Cell names to reembed (none = all registered cells)")
+        help="Convert database(s) onto the standard embedding model (copy-then-atomic-swap)")
+    reembed_p.add_argument("cells", nargs="*", metavar="DATABASE", help="Database names to reembed (none = all registered databases)")
     reembed_p.add_argument("--dry-run", action="store_true",
                            help="Report pending/total chunk counts + ETA without writing anything")
     reembed_p.add_argument("--force", action="store_true",
@@ -2904,14 +2531,12 @@ def main():
             cmd_status(args)
         elif args.command == "health":
             cmd_health(args)
-        elif args.command == "warm":
-            cmd_warm(args)
+        elif args.command == "settings":
+            cmd_settings(args)
         elif args.command == "serving":
             cmd_serving(args)
         elif args.command == "reembed":
             cmd_reembed(args)
-        elif args.command == "relay":
-            cmd_relay(args)
         elif hasattr(args, 'func'):
             args.func(args)
         else:

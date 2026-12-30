@@ -1,19 +1,18 @@
-"""resolve_chunker — the declarative split-strategy dispatch (profile-as-data S1).
+"""resolve_chunker — the declarative split-strategy dispatch.
 
 One strategy vocabulary, one dispatch over the EXISTING chunkers, normalized to a
 common node shape. Plus the cascade resolver that picks a strategy for a file from
 the declared `chunking` block (by_folder > by_subtype > default) and the
 `.flexchunk.json` sidecar (nearest-ancestor wins, highest precedence).
 
-PURE: no DB, no embedding. Returns nodes the pipeline ingests. Nothing imports this
-yet — it is the proven kernel; wiring into docpac/instant is a later, gated stage.
+PURE: no DB, no embedding. Returns nodes the pipeline ingests.
 
 Strategy vocabulary (the `split` values):
     heading[:level]   split at every heading >= level (return_depth) — the lossless default
     ast               code: module ⊃ class ⊃ method (python ast / tree-sitter route)
     whole             one node, the whole body
-    sliding[:window]  fixed-size window (needs breadcrumb ctx; wrapper TODO)
-    template[:sections]  declared section vocab (NEW chunker; TODO)
+    sliding[:window]  fixed-size window (needs breadcrumb ctx; falls back to heading)
+    template[:sections]  declared section vocab
 
 Node shape (normalized): {content, title, position, depth}.
 """
@@ -26,7 +25,7 @@ from pathlib import Path
 VALID_SPLITS = {"heading", "ast", "whole", "sliding", "template"}
 _FLEXCHUNK = ".flexchunk.json"
 
-# instant's mode names → the unified vocabulary (reconciliation)
+# the older mode names → the unified vocabulary
 _INSTANT_ALIAS = {"nest": "heading", "flat": "ast_or_heading", "whole": "whole"}
 
 
@@ -54,18 +53,15 @@ def _normalize(parts) -> list[dict]:
 def split_by(strategy: str, body: str, file_path: str = "", **params) -> list[dict]:
     """Dispatch ONE strategy to its existing chunker, return normalized nodes."""
     from flex.compile.markdown import split_sections, normalize_headers
-    from flex.compile.chunkers import (
-        chunk_file_body, _chunk_whole, _build_code_tree, _build_code_tree_ts, _TS_EXTS,
-    )
+    from flex.compile import code
+    from flex.compile.chunkers import chunk_file_body, _chunk_whole
 
     s = strategy
     if s == "heading":
         fp = file_path or ""
         ext = fp.rsplit(".", 1)[-1].lower() if "." in fp else ""
-        if ext == "py":
-            return _normalize(_build_code_tree(fp or "x.py", body))
-        if ext in _TS_EXTS:
-            return _normalize(_build_code_tree_ts(fp or f"x.{ext}", body, ext))
+        if ext in code.EXTENSIONS:
+            return _normalize(code.read(body, ext, fp)["nodes"])
         level = int(params.get("level", 1))
         secs = split_sections(normalize_headers(body), level=level, return_depth=True)
         return _normalize(secs or [("", body.strip(), 0, 0)])
@@ -78,10 +74,9 @@ def split_by(strategy: str, body: str, file_path: str = "", **params) -> list[di
         return _normalize(chunk_file_body(body, file_path or "x.py"))
     if s == "whole":
         nodes = _normalize(_chunk_whole(body, file_path or "x"))
-        # Obsidian full_note byte-parity: the old vault engine prepended the note
-        # stem as line 1 (`{stem}\n{body}` — chunker.py) so the note NAME is part
-        # of the searchable/embeddable chunk. Preserve it under `title_prefix` so a
-        # migrated vault matches its instant baseline (owner: obsidian = byte-parity).
+        # Obsidian full_note byte-parity: under `title_prefix` the note stem is
+        # prepended as line 1 (`{stem}\n{body}`), so the note NAME is part of the
+        # searchable/embeddable chunk.
         if params.get("title_prefix") and file_path:
             from pathlib import Path as _P
             stem = _P(file_path).stem
@@ -90,7 +85,7 @@ def split_by(strategy: str, body: str, file_path: str = "", **params) -> list[di
                     n["content"] = f"{stem}\n{n['content']}"
         return nodes
     if s == "sliding":
-        # _sliding_window needs breadcrumb context; until a wrapper lands, fall
+        # _sliding_window needs breadcrumb context, so fall
         # back to heading (lossless) rather than silently mis-splitting.
         return split_by("heading", body, file_path, **params)
     if s == "template":
@@ -100,9 +95,8 @@ def split_by(strategy: str, body: str, file_path: str = "", **params) -> list[di
 
 
 def _split_template(body: str, sections: list[str]) -> list[dict]:
-    """NEW (stub): split a body at a declared section-title vocabulary; one node
-    per declared section in canonical order. Present/missing signal is a later
-    concern (storage TBD). Absent sections → whole body."""
+    """Split a body at a declared section-title vocabulary; one node
+    per declared section in canonical order. Absent sections → whole body."""
     if not sections:
         return [{"content": body.strip(), "title": "", "position": 0, "depth": 1}]
     lines = body.splitlines()
@@ -188,13 +182,13 @@ def resolve_rule(coordinate: tuple | None, folder: str, file_path: str,
 
 
 def _alias(rule: dict) -> dict:
-    """Map instant's nest/flat/whole onto the unified vocabulary."""
+    """Map the older nest/flat/whole onto the unified vocabulary."""
     r = dict(rule)
     s = r.get("split")
     if s == "nest":
         r["split"] = "heading"
     elif s == "flat":
-        # instant 'flat' = chunk_file_body (ast route for code, heading for md)
+        # 'flat' = chunk_file_body (ast route for code, heading for md)
         r["split"] = "ast"
     return r
 

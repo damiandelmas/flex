@@ -1,0 +1,16 @@
+# Qdrant for flex: this machine only, one node. Paths are given by the unit.
+log_level: WARN
+telemetry_disabled: true
+service:
+  host: 127.0.0.1
+  http_port: 7341
+  grpc_port: 7342
+  enable_cors: false
+  enable_static_content: false
+  # A scope of half a million row numbers is about 5 MB.
+  max_request_size_mb: 64
+cluster:
+  enabled: false
+storage:
+  optimizers:
+    flush_interval_sec: 5

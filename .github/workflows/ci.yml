@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install flex and its parts
+        run: |
+          pip install -e ".[test,shape]" pytest build
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          python flexsql/fetch_binaries.py
+      - name: The unit tests
+        env:
+          FLEX_SQLITE_VEC: ${{ github.workspace }}/flexsql/extensions/vec0
+        run: python -m pytest tests/ -q -m "not pipeline" --tb=short
+      - name: flexSQL's own
+        run: cd flexsql && python -m unittest discover -s tests

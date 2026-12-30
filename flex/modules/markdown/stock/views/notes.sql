@@ -1,5 +1,5 @@
 -- @name: notes
--- @description: Source-level surface for markdown cells. One row per note with metadata, link counts, and graph intelligence.
+-- @description: Source-level surface for markdown databases. One row per note with metadata, link counts, and graph intelligence.
 
 DROP VIEW IF EXISTS notes;
 CREATE VIEW notes AS

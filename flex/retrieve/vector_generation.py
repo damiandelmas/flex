@@ -179,24 +179,6 @@ def vector_generation(db: sqlite3.Connection, relation: str) -> int | None:
     return int(row[0]) if row else None
 
 
-def changed_rowids(db: sqlite3.Connection, relation: str, since: int):
-    """Rowids whose vector row changed after generation `since`, ascending.
-
-    None when the log cannot answer for that span: it does not exist, or it
-    began after `since`, so some change in between went unrecorded.
-    """
-    try:
-        start = vector_generation(db, change_log_relation(relation))
-        if start is None or since + 1 < start:
-            return None
-        return [int(row[0]) for row in db.execute(
-            "SELECT rid FROM _vector_changes WHERE relation=? AND generation>? "
-            "ORDER BY rid", (relation, int(since)),
-        )]
-    except sqlite3.DatabaseError:
-        return None
-
-
 def bump_vector_generation(db: sqlite3.Connection, relation: str) -> int:
     """Advance a relation in the caller's current write transaction.
 

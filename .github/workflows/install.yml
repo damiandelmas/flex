@@ -1,0 +1,169 @@
+name: A stranger installs flex
+
+# The installer, the downloader and the steps of setup, on a new computer of each kind, from a site of its own.
+on:
+  push:
+    branches: ["installs/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[no-mac]') && '["ubuntu-22.04","ubuntu-24.04-arm","windows-2025"]' || '["macos-15","ubuntu-22.04","ubuntu-24.04-arm","windows-2025"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      FLEX_SITE: http://127.0.0.1:8000
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: A site that holds this version
+        run: |
+          python -m pip install -q build
+          python -m build -q --wheel --outdir site/releases src
+          cd site/releases
+          w=$(ls *.whl)
+          python -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$w" > "$w.sha256"
+          echo "$w" | cut -d- -f2 > latest.txt
+          cp ../../src/install.sh ../../src/install.ps1 ..
+
+      - name: A history of its own, and nothing of the checkout
+        run: |
+          python src/flexsql/tests/sample_sessions.py
+          cp src/tests/right_answers/run_families.py .
+          rm -r src
+          python -m http.server 8000 -d site > /dev/null 2>&1 &
+          for i in $(seq 1 20); do curl -fsS "$FLEX_SITE/releases/latest.txt" && break; sleep 1; done
+
+      - name: Install (Mac and Linux)
+        if: runner.os != 'Windows'
+        run: curl -fsSL "$FLEX_SITE/install.sh" | sh
+
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $site = Start-Process python -ArgumentList '-m','http.server','8000','-d','site' -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          irm "$env:FLEX_SITE/install.ps1" | iex
+          Stop-Process $site
+
+      - name: A new Terminal window finds flex, and not Apple's program of that name
+        if: runner.os == 'macOS'
+        run: |
+          found=$(env -i HOME="$HOME" USER="$USER" TERM=xterm /bin/zsh -lic 'command -v flex')
+          echo "$found"; [ "$found" = "$HOME/.local/bin/flex" ]
+
+      - name: Set up
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          flex setup look
+          time flex setup fetch
+          flex setup start || { tail -60 ~/.flex/logs/setup.log; exit 1; }
+          flex setup keep --yes
+          flex setup status
+
+      - name: Ask
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          fail=0
+          ask() { echo "== $1"; out=$(flexsql claude_code "$2" 2>&1) || echo "exit $?"; echo "$out" | head -c 700; echo; echo "$out" | grep -q "$3" || { echo "MISSING $3"; fail=1; }; }
+          for i in $(seq 1 30); do
+            left=$(flexsql claude_code "SELECT CASE count(*) WHEN 0 THEN 'all' ELSE sum(embedding IS NULL) END FROM _raw_chunks" 2>/dev/null | tail -1 | tr -d '\r')
+            echo "after ${i}0 s: $left rows without a vector"; [ "$left" = 0 ] && break; sleep 10
+          done
+          sleep 10
+          ask words "SELECT t.content FROM keyword('gift card') k JOIN transcript t ON t.id=k.id LIMIT 3" rounded
+          ask meaning "SELECT t.content FROM vec_ops('similar:the backup job was broken pool:3') v JOIN transcript t ON t.id=v.id" backup
+          ask orient "@orient" transcript
+          ask "the tool" "SELECT 'x' AS x" x
+          flex setup status | tee status.json
+          python -c "import json; s=json.load(open('status.json')); assert all(s['running'].values()) and s['searches_by_meaning']=='qdrant', s"
+          for f in ~/.flex/logs/*.log; do echo "== log $f"; tail -8 "$f"; done
+          exit $fail
+
+      - name: A repository's own programs are not run
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p planted/web && cd planted
+          here=$(pwd -W 2>/dev/null || pwd)
+          for name in node npm git python pip3; do
+            printf '#!/bin/sh\necho ran > "%s/RAN-%s"\n' "$here" $name > $name; chmod +x $name
+            for kind in cmd bat; do printf '@echo ran > "%s/RAN-%s-%s"\r\n' "$here" $name $kind > $name.$kind; done
+          done
+          printf 'def find():\n    pass\n\ndef go():\n    find()\n' > a.py
+          printf 'export function open() {}\nopen();\n' > web/a.ts; echo '{}' > web/tsconfig.json
+          flex init --module flex-code --path . | tee said.txt
+          ls; ! ls | grep RAN
+          grep -q 'Python: 1 files linked' said.txt
+
+      - name: With a Python environment active, whose libraries are large
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          python -m venv active
+          if [ -d active/Scripts ]; then source active/Scripts/activate; else source active/bin/activate; fi
+          python -m pip install -q networkx scikit-learn
+          mkdir shop
+          cat > shop/a.py <<'END'
+          import networkx as nx
+          import numpy as np
+          from sklearn.neighbors import NearestNeighbors
+
+
+          def find(rows):
+              graph = nx.Graph()
+              near = NearestNeighbors(n_neighbors=3).fit(rows).kneighbors(rows)
+              graph.add_edges_from(near[1])
+              return nx.pagerank(graph), np.asarray(near)
+
+
+          def go(rows):
+              return find(rows)
+          END
+          time flex init --module flex-code --path shop | tee said.txt
+          grep -q 'Python: 1 files linked' said.txt
+
+      - name: flex-code and flex-wiki, over two public repositories
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          python run_families.py --load repos
+          python run_families.py --live repos || { for f in ~/.flex/logs/*.log; do echo "== log $f"; tail -25 "$f"; done; exit 1; }
+
+      - name: The installer, run again (Mac and Linux)
+        if: runner.os != 'Windows'
+        run: curl -fsSL "$FLEX_SITE/install.sh" | sh
+
+      - name: The installer, run again (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $site = Start-Process python -ArgumentList '-m','http.server','8000','-d','site' -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          irm "$env:FLEX_SITE/install.ps1" | iex
+          Stop-Process $site
+
+      - name: And flex answers as before
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          flex setup status | tee status.json
+          python -c "import json; s=json.load(open('status.json')); assert s['ok'] and all(s['running'].values()), s"
+          flexsql claude_code "SELECT t.content FROM keyword('gift card') k JOIN transcript t ON t.id=k.id LIMIT 3" | grep rounded
+          python run_families.py --live repos

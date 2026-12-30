@@ -41,7 +41,11 @@ CREATE TABLE IF NOT EXISTS _edges_annotation_target (
     target_end_chunk_id TEXT CHECK (
         target_end_chunk_id IS NULL OR
         (length(target_end_chunk_id) > 0 AND target_end_chunk_id <> target_chunk_id)
-    )
+    ),
+    -- Where the target sits, filled from the target cell (flex.modules.extension.ledger.targets):
+    -- its session and the time of the message the note is about (Unix seconds).
+    target_source_id TEXT,
+    target_time INTEGER
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS annotation_exact_target
@@ -51,6 +55,10 @@ CREATE INDEX IF NOT EXISTS annotation_target_cell
     ON _edges_annotation_target(target_cell_id);
 CREATE INDEX IF NOT EXISTS annotation_target_chunk
     ON _edges_annotation_target(target_chunk_id);
+CREATE INDEX IF NOT EXISTS annotation_target_time
+    ON _edges_annotation_target(target_time);
+CREATE INDEX IF NOT EXISTS annotation_target_source
+    ON _edges_annotation_target(target_source_id, target_time);
 CREATE INDEX IF NOT EXISTS annotation_wing ON _types_annotation(wing);
 CREATE INDEX IF NOT EXISTS annotation_hall ON _types_annotation(hall);
 CREATE INDEX IF NOT EXISTS annotation_room ON _types_annotation(room);
@@ -102,6 +110,14 @@ AFTER UPDATE OF content ON _raw_chunks BEGIN
     INSERT INTO chunks_fts(rowid, content) VALUES (NEW.rowid, NEW.content);
 END;
 
+-- Registered database ids, mirrored from the registry when the Ledger opens.
+-- The insert trigger refuses a target_cell_id that is not here, so a mistyped
+-- id cannot create notes that point at no database.
+CREATE TABLE IF NOT EXISTS target_cells (
+    id   TEXT PRIMARY KEY,
+    name TEXT
+);
+
 CREATE VIEW IF NOT EXISTS annotations AS
 SELECT
     c.id AS annotation_id,
@@ -123,10 +139,47 @@ SELECT
         WHERE r.annotation_id = c.id
     ), 1) AS current_revision,
     t.metadata,
-    e.target_end_chunk_id
+    e.target_end_chunk_id,
+    e.target_source_id,
+    e.target_time
 FROM _raw_chunks c
 JOIN _types_annotation t ON t.chunk_id = c.id
 JOIN _edges_annotation_target e ON e.chunk_id = c.id;
+
+-- The Ledger read as an index: every entry with its description, by when the work happened.
+-- An entry is a landmark (one message) or a summary (a stretch of messages). Its description is
+-- 2-3 sentences read first: a landmark's note whole, a summary's Overview paragraph, or, where a
+-- summary has no Overview, the first paragraph of its account. Open a landmark for its message and
+-- a summary for its account, then its messages. written_at is when the entry was written; it is not
+-- the default order of anything. An entry not yet resolved against its target cell (target_time NULL)
+-- is placed at its write time.
+CREATE VIEW IF NOT EXISTS ledger_entries AS
+SELECT
+    annotation_id, cell_id, session_id, target_chunk_id, target_end_chunk_id, kind,
+    message_ts, message_time, time_resolved,
+    CASE WHEN kind = 'landmark' THEN note
+         ELSE trim(CASE WHEN instr(rest, char(10) || char(10)) > 0
+                        THEN substr(rest, 1, instr(rest, char(10) || char(10)) - 1)
+                        ELSE rest END) END AS description,
+    note, hall, weight, author_session_id, written_at
+FROM (
+    SELECT
+        a.annotation_id,
+        a.target_cell_id AS cell_id,
+        a.target_source_id AS session_id,
+        a.target_chunk_id,
+        a.target_end_chunk_id,
+        CASE WHEN a.target_end_chunk_id IS NULL THEN 'landmark' ELSE 'summary' END AS kind,
+        COALESCE(a.target_time, a.created_at) AS message_ts,
+        datetime(COALESCE(a.target_time, a.created_at), 'unixepoch') AS message_time,
+        a.target_time IS NOT NULL AS time_resolved,
+        CASE WHEN substr(t, 1, 9) = 'Overview:' THEN ltrim(substr(t, 10))
+             WHEN substr(t, 1, 12) = '## Overview' || char(10) THEN substr(t, 13)
+             ELSE t END AS rest,
+        a.note, a.hall, a.weight, a.author_session_id,
+        a.updated_at AS written_at
+    FROM (SELECT *, trim(replace(note, char(13) || char(10), char(10))) AS t FROM annotations) AS a
+);
 
 CREATE VIEW IF NOT EXISTS annotation_history AS
 SELECT
@@ -178,6 +231,8 @@ INSTEAD OF INSERT ON annotations BEGIN
     SELECT CASE
         WHEN NEW.target_cell_id IS NULL OR NEW.target_chunk_id IS NULL
         THEN RAISE(ABORT, 'annotation target identity is required')
+        WHEN NOT EXISTS (SELECT 1 FROM target_cells WHERE id = NEW.target_cell_id)
+        THEN RAISE(ABORT, 'annotation target_cell_id is not a registered database id: copy it from the registry (a newly registered database is added to target_cells when the Ledger next opens)')
         WHEN NEW.note IS NULL
         THEN RAISE(ABORT, 'annotation note is required')
     END;
@@ -213,7 +268,8 @@ INSTEAD OF INSERT ON annotations BEGIN
         NEW.metadata
     );
     INSERT INTO _edges_annotation_target(
-        chunk_id, target_cell_id, target_chunk_id, target_end_chunk_id
+        chunk_id, target_cell_id, target_chunk_id, target_end_chunk_id,
+        target_source_id, target_time
     ) VALUES (
         COALESCE(NEW.annotation_id,
             (SELECT r.annotation_id FROM annotation_revisions r
@@ -223,7 +279,9 @@ INSTEAD OF INSERT ON annotations BEGIN
             json_array(NEW.target_cell_id, NEW.target_chunk_id, NEW.target_end_chunk_id)),
         NEW.target_cell_id,
         NEW.target_chunk_id,
-        NEW.target_end_chunk_id
+        NEW.target_end_chunk_id,
+        NEW.target_source_id,
+        NEW.target_time
     );
 END;
 

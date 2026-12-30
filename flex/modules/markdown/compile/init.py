@@ -81,12 +81,9 @@ def compile_vault(
         cell_type: 'obsidian' or 'markdown'.
         description: Optional cell description.
         exclude: Additional exclude patterns (dirs ending /, else fnmatch).
-        profile: IngestProfile seam (markdown/obsidian/docpac). The default
-            (None) runs today's markdown/obsidian behavior unchanged. The docpac
-            flavor currently drives its own pipeline (docpac/compile/init.py) off
-            `docpac_profile()`; structural routing of docpac registration/embed
-            through this function is deferred to S6 (needs sdk.register to forward
-            corpus_path/unlisted + docpac schema alignment — see the S3 receipt).
+        profile: IngestProfile (markdown/obsidian/docpac). The default (None) runs
+            the markdown/obsidian behavior. The docpac flavor drives its own
+            pipeline (docpac/compile/init.py) off `docpac_profile()`.
 
     Returns:
         Open sqlite3.Connection. Cell is registered and MCP-queryable.
@@ -271,21 +268,21 @@ def compile_vault(
         print(f"  Dataview fields: {total_fields}")
 
     # ── Wikilink Resolution ───────────────────────────────────────────
-    if total_wikilinks:
-        print("  Resolving wikilinks...")
-        from flex.modules.markdown.compile.wikilinks import resolve_all_wikilinks
-        aliases_by_path = {}
-        for entry in entries:
-            try:
-                text = entry.path.read_text(encoding='utf-8', errors='ignore')
-                fm, _ = parse_frontmatter(text)
-                als = extract_aliases(fm)
-                if als:
-                    aliases_by_path[entry.rel_path] = als
-            except Exception:
-                pass
-        resolved, unresolved = resolve_all_wikilinks(db, entries, aliases_by_path)
-        print(f"  Wikilinks: {resolved} resolved, {unresolved} unresolved")
+    # Also where no note links to another: the views read the tables this makes.
+    print("  Resolving wikilinks...")
+    from flex.modules.markdown.compile.wikilinks import resolve_all_wikilinks
+    aliases_by_path = {}
+    for entry in entries:
+        try:
+            text = entry.path.read_text(encoding='utf-8', errors='ignore')
+            fm, _ = parse_frontmatter(text)
+            als = extract_aliases(fm)
+            if als:
+                aliases_by_path[entry.rel_path] = als
+        except Exception:
+            pass
+    resolved, unresolved = resolve_all_wikilinks(db, entries, aliases_by_path)
+    print(f"  Wikilinks: {resolved} resolved, {unresolved} unresolved")
 
     # ── Embed ─────────────────────────────────────────────────────────
     if embed_vectors:
@@ -296,7 +293,7 @@ def compile_vault(
             if 'model not found' in str(e).lower() or 'embedding model' in str(e).lower():
                 print(
                     f"  [warning] Embedding model not found. Run 'flex init' first.\n"
-                    f"  Cell created with {total_chunks} chunks (unembedded).",
+                    f"  Database created with {total_chunks} chunks (unembedded).",
                     file=sys.stderr
                 )
             else:
@@ -324,7 +321,7 @@ def compile_vault(
              presets_dirs=presets_dirs,
              lifecycle='watch',
              watch_path=str(root))
-    print(f"  Cell '{name}' ready. Query with: flex search --cell {name} \"@orient\"")
+    print(f"  Database '{name}' ready. Query with: flex search --database {name} \"@orient\"")
 
     return db
 
@@ -332,9 +329,9 @@ def compile_vault(
 if __name__ == '__main__':
     import argparse
 
-    parser = argparse.ArgumentParser(description="Compile a markdown vault into a flex cell")
+    parser = argparse.ArgumentParser(description="Compile a markdown vault into a flex database")
     parser.add_argument("path", type=Path, help="Path to vault/folder root")
-    parser.add_argument("--name", default=None, help="Cell name (default: directory name)")
+    parser.add_argument("--name", default=None, help="Database name (default: directory name)")
     parser.add_argument("--exclude", action="append", default=[], help="Exclude patterns")
     args = parser.parse_args()
 

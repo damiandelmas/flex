@@ -7,7 +7,7 @@ For each target cell (any registered cell with a `_raw_sources` table),
 assign SOMA file UUIDs to every path in `_raw_sources` and INSERT OR
 REPLACE them into `_edges_fs_identity` — creating that table first if the
 cell predates it (e.g. docpac/markdown cells, which never had a SOMA
-identity edge table at all; identity-seam G0-identity). Never
+identity edge table at all). Never
 rebuilds/re-chunks/re-embeds — this only ever writes into the identity
 edge table. Idempotent: a cell already at full coverage (before >= total)
 is skipped.
@@ -27,12 +27,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
-# Canonical identity edge table (identity-seam: _edges_fs_identity is the
-# schema every engine converges on — the view-join target `instant` already
-# writes, not docpac's `_raw_sources.file_uuid` column). Same DDL as
-# flex/modules/instant/install.py::_FS_IDENTITY_DDL — kept identical so a
-# cell backfilled here and one stamped by instant at compile time are
-# indistinguishable.
+# Canonical identity edge table (_edges_fs_identity is the schema every engine
+# converges on — the view-join target, not docpac's `_raw_sources.file_uuid`
+# column).
 _FS_IDENTITY_DDL = """
 CREATE TABLE IF NOT EXISTS _edges_fs_identity (
     source_id TEXT PRIMARY KEY,
@@ -64,7 +61,7 @@ def _registered_cells() -> list[tuple[str, Path]]:
 def _source_paths(conn: sqlite3.Connection) -> tuple[list[str], dict[str, str] | None]:
     """Paths to assign identity for, plus an optional source_path->source_id map.
 
-    Instant cells: ``source_id`` IS the file path — return it directly
+    Path-keyed cells: ``source_id`` IS the file path — return it directly
     (map=None). docpac-shape cells: ``_raw_sources`` has a ``source_path``
     column and a non-path ``source_id`` — assign against ``source_path``,
     and return the reverse map so the caller inserts ``(source_id, uuid)``
@@ -104,15 +101,14 @@ def backfill_cell(name: str, db_path: Path, dry_run: bool = False) -> dict:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_raw_sources'"
         ).fetchone()
         if not has_sources:
-            result.update(status="skip", reason="no _raw_sources table (not a chunk-atom cell)")
+            result.update(status="skip", reason="no _raw_sources table (not a chunk-atom database)")
             return result
 
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_edges_fs_identity'"
         ).fetchone()
         if not has_table:
-            # docpac/markdown-shaped cells never had this table (identity-seam
-            # G0-identity gap) — create it rather than skip, so backfill can
+            # some docpac/markdown-shaped cells lack this table — create it rather than skip, so backfill can
             # be the honest closer for cells that predate the shared mint
             # step, not a no-op on them. INSERT-only downstream; never drops
             # or migrates an existing identity surface. Dry-run never
@@ -189,7 +185,7 @@ def _format_line(r: dict) -> str:
 def report(results: list[dict], dry_run: bool = False) -> int:
     """Print the per-cell + total summary. Returns a process exit code."""
     if not results:
-        print("No matching registered cells.")
+        print("No matching registered databases.")
         return 1
 
     print("SOMA identity backfill" + (" (dry run)" if dry_run else ""))
@@ -208,7 +204,7 @@ def report(results: list[dict], dry_run: bool = False) -> int:
     pct = (total_after / total_total * 100) if total_total else 0.0
     print(
         f"  {'TOTAL':<28} {total_before:>7,} -> {total_after:>7,}  "
-        f"({pct:5.1f}% of {total_total:,})  [{swept} cell(s)]"
+        f"({pct:5.1f}% of {total_total:,})  [{swept} database(s)]"
     )
     return 0
 
@@ -217,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="SOMA identity backfill — stamp _edges_fs_identity without a rebuild"
     )
-    parser.add_argument("--cell", default=None, help="Only this cell (default: all registered cells)")
+    parser.add_argument("--database", "--cell", dest="cell", metavar="DATABASE", default=None, help="Only this database (default: all registered databases)")
     parser.add_argument("--dry-run", action="store_true", help="Report coverage only, write nothing")
     args = parser.parse_args(argv)
 

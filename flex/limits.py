@@ -46,22 +46,21 @@ _DECLARED = [
     _s("FLEX_HTTP_KEEPALIVE_S", 120, int, "s", "idle seconds before an HTTP connection is closed"),
     # Serving: vector cache
     _s("FLEX_STRUCTURE_MAX_CANDIDATES", 5000, int, "candidates", "candidates a structural token may compare pairwise in one query"),
-    _s("FLEX_DOORS_TOLERANCE", 1e-4, float, "score", "largest score difference the door check accepts between two doors for the same row"),
+    _s("FLEX_SCOPE_MAX_SCORED", 50_000, int, "rows", "rows of a scope scored one by one when a search gives no pool: on a database in Qdrant"),
+    _s("FLEX_VECTOR_TIMEOUT_S", 60, float, "s", "seconds a search by meaning may wait for Qdrant and the embedding service"),
     # Serving: held result windows (apply only when a gate is declared)
-    _s("FLEX_RESULT_WINDOW_TTL", 600, float, "s", "lifetime of a held result window"),
-    _s("FLEX_RESULT_WINDOW_COUNT", 32, int, "windows", "held result windows kept"),
     # Serving: query history log
     _s("FLEX_QUERY_LOG_MAX_BYTES", 50 * MiB, int, "bytes", "size at which the query history log rotates"),
-    _s("FLEX_QUERY_LOG_MAX_AGE_DAYS", 7, float, "days", "age at which the query history log rotates (rotated, not removed)"),
+    _s("FLEX_QUERY_LOG_MAX_AGE_DAYS", 7, float, "days", "age at which the query history log rotates"),
+    _s("FLEX_QUERY_LOG_KEEP_DAYS", 30, float, "days", "age past which query history logs are deleted"),
     # Embedding owner and its clients
     _s("FLEX_EMBED_MAX_TEXTS", 64, int, "texts", "texts in one embedding request (clients split a commit)"),
     _s("FLEX_EMBED_TIMEOUT_S", 300, float, "s", "base seconds one embedding request may run"),
     _s("FLEX_EMBED_PER_WINDOW_TIMEOUT_S", 30, float, "s", "seconds added per estimated window beyond the first"),
     _s("FLEX_EMBED_QUERY_BATCH", 64, int, "texts", "query texts encoded per model call"),
     _s("FLEX_EMBED_DOC_SLICE", 8, int, "texts", "document texts encoded per model call (the inference lock is released between slices)"),
-    _s("FLEX_EMBED_WINDOW_TOKENS", 2048, int, "tokens", "window for a NEW cell; each cell then declares its own in _meta vec:window_tokens"),
+    _s("FLEX_EMBED_WINDOW_TOKENS", 2048, int, "tokens", "window for a NEW database; each database then declares its own in _meta vec:window_tokens"),
     # Ingestion
-    _s("FLEX_SESSION_FILE_MAX_BYTES", 512 * MiB, int, "bytes", "largest session file read whole; larger is refused and recorded in _ingest_debt"),
     _s("FLEX_FILE_BODY_MAX_CHARS", None, int, "chars", "largest file body ingested; a skipped body is recorded in _ingest_debt"),
 ]
 
@@ -132,7 +131,7 @@ def declare_cell_window_tokens(db) -> int:
     from flex.envelope import metadata_relation
     relation = metadata_relation(db)
     if relation is None:
-        raise ValueError("a cell without _meta cannot declare vec:window_tokens")
+        raise ValueError("a database without _meta cannot declare vec:window_tokens")
     db.execute(
         f"INSERT OR IGNORE INTO {relation}(key, value) VALUES (?, ?)",
         (WINDOW_TOKENS_META_KEY, str(value)),

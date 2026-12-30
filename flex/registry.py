@@ -12,6 +12,7 @@ import os
 import sqlite3
 import sys
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -20,14 +21,6 @@ from typing import Optional
 FLEX_HOME = Path(os.environ.get("FLEX_HOME", Path.home() / ".flex"))
 CELLS_DIR = FLEX_HOME / "cells"
 REGISTRY_DB = FLEX_HOME / "registry.db"
-
-def retired_cell_message(name: str) -> str | None:
-    """Return optional deployment-specific retirement guidance."""
-    try:
-        from flex.modules.registry_ext import retired_cell_message as _retired
-    except ImportError:
-        return None
-    return _retired(name)
 
 # ── Hook registry ────────────────────────────────────────
 # Extensible hook system for optional modules and plugins.
@@ -42,24 +35,9 @@ def get_hook(name: str):
     return _hooks.get(name)
 
 
-def query_target_opener(name: str):
-    """Return an optional deployment-owned query target opener.
-
-    Named SQLite cells remain the default and public query contract.  A local
-    deployment may expose a composed, query-local target through the optional
-    registry extension without teaching the core registry its product names or
-    source membership.
-    """
-    try:
-        from flex.modules.registry_ext import query_target_opener as _opener
-    except ImportError:
-        return None
-    return _opener(name)
-
-
 _plugins_loaded = False
 
-# H4 — plugin module names must match ^flex(\.[a-zA-Z0-9_]+)+$.
+# Plugin module names must match ^flex(\.[a-zA-Z0-9_]+)+$.
 # Each segment must be a valid Python identifier, preventing consecutive
 # dots and arbitrary code execution via a poisoned plugins.txt.
 import re as _re
@@ -207,6 +185,9 @@ def _open_registry() -> sqlite3.Connection:
             else:
                 print(f"[registry] migration warning: {e}", file=sys.stderr)
 
+    from flex import settings
+    settings.ensure(db)
+
     # Declare the stale-refresh budget on every cell that has none.  A value a
     # cell already carries is never changed.
     try:
@@ -271,13 +252,18 @@ _TYPE_TABLE_MAP = {
     '_types_codex_turn': 'codex',
     '_types_message':   'claude_code',
     '_types_markdown':  'markdown',
+    # Databases of modules kept outside this repository.
+    '_types_docpac':    'docpac',
+    '_types_reddit':    'reddit',
+    '_types_hn':        'hn',
+    '_types_bluesky':   'bluesky',
+    '_types_lobsters':  'lobsters',
+    '_types_devto':     'devto',
+    '_types_x':         'x',
+    '_types_arxiv':     'arxiv',
+    '_types_people':    'people',
+    '_types_skills':    'skills',
 }
-
-try:
-    from flex.modules.registry_ext import _EXT_TABLES
-    _TYPE_TABLE_MAP.update(_EXT_TABLES)
-except ImportError:
-    pass
 
 
 _TYPE_TABLE_RE = _re.compile(r'^_types_([a-zA-Z0-9_]+)$')
@@ -330,7 +316,7 @@ def _auto_detect(path_str: str) -> tuple[str | None, str | None]:
                     cell_type = detected_type
                     print(
                         f"[registry] {path_str}: cell_type {detected_type!r} "
-                        f"inferred from table {table_name}; the cell should "
+                        f"inferred from table {table_name}; the database should "
                         f"state it in _meta.cell_type",
                         file=sys.stderr,
                     )
@@ -345,14 +331,14 @@ def _auto_detect(path_str: str) -> tuple[str | None, str | None]:
                     if unknown:
                         print(
                             f"[registry] {path_str}: cell_type is ambiguous "
-                            f"({', '.join(unknown)}); the cell must state "
+                            f"({', '.join(unknown)}); the database must state "
                             f"_meta.cell_type",
                             file=sys.stderr,
                         )
                 else:
                     print(
                         f"[registry] {path_str}: cell_type {cell_type!r} "
-                        f"inferred from its only _types_ table; the cell "
+                        f"inferred from its only _types_ table; the database "
                         f"should state it in _meta.cell_type",
                         file=sys.stderr,
                     )
@@ -418,7 +404,7 @@ def register_cell(
 
     # External authoritative databases require an explicit, durable opt-in.
     if not (_is_safe_cell_path(Path(path_str)) or external_allowed):
-        raise ValueError(f"Cell path must be within {FLEX_HOME}: {path_str}")
+        raise ValueError(f"Database path must be within {FLEX_HOME}: {path_str}")
 
     corpus_str = str(Path(corpus_path).resolve()) if corpus_path else None
     watch_str = str(Path(watch_path).resolve()) if watch_path else None
@@ -453,7 +439,7 @@ def register_cell(
     if existing and existing['id']:
         if cell_id is not None and str(existing['id']) != cell_id:
             raise ValueError(
-                f"Cell {name!r} is already registered with a different identity"
+                f"Database {name!r} is already registered with a different identity"
             )
         cell_id = str(existing['id'])
     else:
@@ -518,12 +504,29 @@ def register_cell(
         )
     db.commit()
     db.close()
+    if existing is None:
+        _tell_ledger(cell_id, name)
     return cell_id
+
+
+def _tell_ledger(cell_id: str, name: str) -> None:
+    """Add a new database to the list the Ledger checks a note's target against."""
+    path = resolve_cell("ledger")
+    if path is None:
+        return
+    try:
+        with closing(sqlite3.connect(path, timeout=_registry_lock_s())) as ledger:
+            ledger.execute("INSERT INTO target_cells(id, name) VALUES (?, ?) "
+                           "ON CONFLICT(id) DO UPDATE SET name = excluded.name", (cell_id, name))
+            ledger.commit()
+    except sqlite3.Error as exc:
+        print(f"[registry] {name}: the Ledger was not told of it ({exc})", file=sys.stderr)
 
 
 def unregister_cell(name: str) -> bool:
     """Remove a cell from the registry. Returns True if it existed."""
     db = _open_registry()
+    db.execute("DELETE FROM settings WHERE database = ?", (name,))
     cursor = db.execute("DELETE FROM cells WHERE name = ?", (name,))
     db.commit()
     deleted = cursor.rowcount > 0
@@ -555,19 +558,14 @@ def _publish_refusal(p: Path) -> str | None:
         return f"cannot open: {e}"
     except sqlite3.Error as e:
         return f"cannot open: {e}"
-    return None if row else "no _meta; not a flex cell"
+    return None if row else "no _meta; not a flex database"
 
 
 def _is_safe_cell_path(p: Path) -> bool:
-    """Validate that a cell path is within FLEX_HOME or a known safe location."""
+    """Whether a cell's path is within FLEX_HOME."""
     try:
         resolved = p.resolve()
-        # Allow paths within FLEX_HOME (standard) or /tmp (testing)
-        if str(resolved).startswith(str(FLEX_HOME.resolve())):
-            return True
-        if str(resolved).startswith("/tmp/"):
-            return True
-        return False
+        return resolved.is_relative_to(FLEX_HOME.resolve())
     except (OSError, ValueError):
         return False
 
@@ -714,25 +712,6 @@ def discover_cells() -> list[str]:
     return sorted(names)
 
 
-def discover_active_cells() -> list[str]:
-    """Compatibility alias for callable, discoverable cells.
-
-    Startup resource policy is owned by :func:`discover_prewarm_cells`.
-    """
-    return discover_cells()
-
-
-def discover_prewarm_cells() -> list[str]:
-    """Return callable cells explicitly selected for eager vector warmup."""
-    names = []
-    for cell in list_cells():
-        if not cell.get('active', 1) or not cell.get('prewarm', 0):
-            continue
-        if Path(cell['path']).exists():
-            names.append(cell['name'])
-    return sorted(names)
-
-
 def set_active(name: str, active: bool) -> bool:
     """Set query/lifecycle availability. Returns True if cell existed."""
     db = _open_registry()
@@ -740,20 +719,6 @@ def set_active(name: str, active: bool) -> bool:
     cursor = db.execute(
         "UPDATE cells SET active = ?, updated_at = ? WHERE name = ?",
         (1 if active else 0, now, name)
-    )
-    db.commit()
-    updated = cursor.rowcount > 0
-    db.close()
-    return updated
-
-
-def set_prewarm(name: str, prewarm: bool) -> bool:
-    """Set eager startup cache policy without changing cell availability."""
-    db = _open_registry()
-    now = datetime.now(timezone.utc).isoformat()
-    cursor = db.execute(
-        "UPDATE cells SET prewarm = ?, updated_at = ? WHERE name = ?",
-        (1 if prewarm else 0, now, name),
     )
     db.commit()
     updated = cursor.rowcount > 0

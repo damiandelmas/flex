@@ -1,7 +1,7 @@
 [project]
 name = "getflex"
-version = "0.58.0"
-description = "Knowledge engine for AI agents. Compile any data source into a queryable SQLite cell with embeddings, graph intelligence, and full-text search."
+version = "0.60.0"
+description = "Your Claude Code sessions, searchable: kept in SQLite on your computer, and asked in SQL by any agent there."
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
@@ -33,11 +33,28 @@ dependencies = [
     "tree-sitter>=0.25,<0.26",
     "tree-sitter-javascript>=0.25,<0.26",
     "tree-sitter-typescript>=0.23,<0.24",
+    "tree-sitter-python>=0.25,<0.26",
+    "tree-sitter-go>=0.25,<0.26",
+    "tree-sitter-rust>=0.24,<0.25",
+    "tree-sitter-java>=0.23,<0.24",
+    "tree-sitter-c>=0.24,<0.25",
+    "tree-sitter-cpp>=0.23,<0.24",
+    "tree-sitter-c-sharp>=0.23,<0.26",
+    "tree-sitter-ruby>=0.23,<0.24",
+    "tree-sitter-php>=0.24,<0.27",
+    "tree-sitter-swift>=0.7,<0.8",
+    "tree-sitter-kotlin>=1.1,<2",
+    "tree-sitter-scala>=0.24,<0.27",
     "sqlite-vec>=0.1.9,<0.2",
+    "qdrant-client==1.21.0",
 ]
 
 [project.optional-dependencies]
 test = ["jsonschema>=4"]
+# query modules that need more than the core: install getflex[shape]
+shape = ["ripser>=0.7,<0.8", "scipy>=1.11,<2"]
+# making the vectors of a long history on the person's own Modal account: flex/first_history.py
+modal = ["modal>=1.5,<2"]
 
 [project.urls]
 Homepage = "https://getflex.dev"
@@ -46,17 +63,14 @@ Paper = "https://arxiv.org/abs/2603.22587"
 
 [project.scripts]
 flex = "flex.cli:main"
+flexsql = "flex.flexsql:main"
 
 [tool.setuptools.package-data]
 flex = [
-    "modules/annotations/**/*.sql",
-    "modules/arxiv/**/*.sql",
-    "modules/arxiv/**/*.md",
     "modules/claude_code/**/*.sql",
     "modules/claude_code/**/*.md",
     "modules/claude_code/assets/*.png",
     "modules/codex/**/*.md",
-    "modules/deepseek/**/*.md",
     "modules/pi/**/*.md",
     "modules/extension/ledger/**/*.sql",
     "modules/docpac/stock/**/*.sql",
@@ -66,32 +80,33 @@ flex = [
     "modules/fs/compile/stock/**/*.md",
     "modules/fs/compile/stock/**/*.json",
     "modules/fs/stock/**/*.sql",
-    "modules/github/**/*.sql",
-    "modules/github/**/*.md",
-    "modules/goose/**/*.sql",
-    "modules/goose/**/*.md",
-    "modules/hn/**/*.sql",
-    "modules/hn/**/*.md",
+    "modules/wiki/**/*.sql",
     "modules/markdown/**/*.sql",
     "modules/markdown/**/*.md",
-    "modules/reddit/**/*.sql",
-    "modules/reddit/**/*.md",
-    "modules/skills/**/*.sql",
-    "modules/skills/**/*.md",
     "modules/soma/**/*.sql",
     "retrieve/presets/general/*.sql",
     "ai/skills/**/*",
+]
+
+flexsql = [
+    "sqlite3",
+    "PINS.txt",
+    "README.md",
+    "compute/pyproject.toml",
+    "compute/uv.lock",
+    "qdrant/config.yaml",
+    "qdrant/LICENSE.qdrant",
 ]
 
 [tool.setuptools.exclude-package-data]
 flex = ["onnx/model.onnx", "onnx/model.onnx.data"]
 
 [tool.setuptools.packages.find]
-include = ["flex*"]
-exclude = ["flex_embed*"]
+include = ["flex", "flex.*", "flexsql", "flexsql.compute", "flexsql.qdrant"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-p no:deepeval"
 markers = [
     "unit: In-memory SQLite, no external deps",
     "pipeline: Needs ONNX model on disk",

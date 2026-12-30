@@ -135,7 +135,7 @@ def discover_install_modules() -> dict[str, dict[str, Any]]:
             continue
         for install_py in sorted(root.glob("*/install.py")):
             folder = install_py.parent.name
-            if folder.startswith("_"):
+            if folder.startswith("_") or "." in folder:  # a dot: a copy set aside
                 continue
             try:
                 mod = _load_install_module_from_path(folder, install_py)
@@ -166,7 +166,7 @@ def discover_plugin_modules() -> list[Any]:
             continue
         for plugin_py in sorted(root.glob("*/plugin.py")):
             folder = plugin_py.parent.name
-            if folder.startswith("_"):
+            if folder.startswith("_") or "." in folder:
                 continue
             try:
                 plugins.append(_load_plugin_module_from_path(folder, plugin_py))
@@ -189,22 +189,6 @@ def discover_query_tokens() -> dict[str, str]:
         if isinstance(value, dict):
             tokens.update({str(k): str(v) for k, v in value.items()})
     return tokens
-
-
-def discover_query_materializers() -> list[Any]:
-    """Return query materializers from external plugin.py files."""
-    materializers: list[Any] = []
-    for mod in discover_plugin_modules():
-        register = getattr(mod, "register_query_materializers", None)
-        if not callable(register):
-            continue
-        try:
-            value = register()
-        except Exception:
-            continue
-        if value:
-            materializers.extend(list(value))
-    return materializers
 
 
 @lru_cache(maxsize=1)

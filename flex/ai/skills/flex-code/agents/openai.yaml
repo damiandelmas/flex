@@ -1,0 +1,6 @@
+interface:
+  display_name: "Code"
+  short_description: "Ask an indexed repository about its code"
+  default_prompt: "Use $flex:code to find where something is defined, what calls it and what breaks if it changes."
+policy:
+  allow_implicit_invocation: true

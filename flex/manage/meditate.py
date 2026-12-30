@@ -73,7 +73,7 @@ def _search_faiss(emb_matrix, top_k, threshold, faiss, backend):
 def _search_batched_numpy(emb_matrix, top_k, threshold, batch_size=2000):
     """Batched brute-force similarity search. Memory-safe for large matrices.
 
-    Instead of materializing an N×N matrix (114K×114K = 49GB), processes
+    Instead of materializing an N×N matrix (100K×100K float32 is 40GB), processes
     in row-batches of `batch_size`. Peak memory: N × batch_size float32.
     """
     n = emb_matrix.shape[0]
@@ -511,7 +511,7 @@ def run_cli(cell_path: str, table: str = '_raw_sources',
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Flex meditate — offline graph intelligence')
-    parser.add_argument('--cell', required=True, help='Path to cell .db file')
+    parser.add_argument('--database', '--cell', dest='cell', metavar='DATABASE', required=True, help='Path to database .db file')
     parser.add_argument('--table', default='_raw_sources')
     parser.add_argument('--threshold', type=float, default=0.55)
     parser.add_argument('--top-k', type=int, default=None,

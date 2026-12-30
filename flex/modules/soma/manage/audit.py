@@ -89,7 +89,7 @@ def audit(conn: sqlite3.Connection) -> dict:
 def main():
     cell_path = resolve_cell('claude_code')
     if not cell_path:
-        print("[audit] FATAL: claude_code cell not found", file=sys.stderr)
+        print("[audit] FATAL: claude_code database not found", file=sys.stderr)
         sys.exit(1)
 
     conn = sqlite3.connect(str(cell_path), timeout=30.0)
@@ -101,7 +101,7 @@ def main():
 
     results = audit(conn)
 
-    print(f"\nSOMA Identity Audit — claude_code cell")
+    print(f"\nSOMA Identity Audit — claude_code database")
     print("=" * 40)
     for field, (covered, applicable, pct) in results.items():
         print(f"  {field:15s} {covered:>8,} / {applicable:>8,}  ({pct:.1f}%)")

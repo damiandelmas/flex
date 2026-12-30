@@ -1,5 +1,5 @@
 -- @name: sections
--- @description: Chunk-level surface for markdown cells. Sections with heading hierarchy, folder, tags, and graph scores.
+-- @description: Chunk-level surface for markdown databases. Sections with heading hierarchy, folder, tags, and graph scores.
 
 DROP VIEW IF EXISTS sections;
 CREATE VIEW sections AS

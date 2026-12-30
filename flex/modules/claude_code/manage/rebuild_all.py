@@ -23,8 +23,8 @@ from flex.modules.claude_code.manage.noise import graph_filter_sql
 from flex.registry import resolve_cell
 CLAUDE_CODE_DB = resolve_cell('claude_code')
 
-# Selective pooling + mean centering shifted median pairwise similarity
-# from 0.61 to -0.006. 0.55 threshold gives 15.2% density, ~48 communities.
+# Selective pooling and mean centering put the median pairwise similarity near
+# zero; the threshold is set for that scale.
 GRAPH_THRESHOLD = 0.55
 
 
@@ -50,13 +50,14 @@ def rebuild_warmup_types(db):
             is_warmup_only INTEGER DEFAULT 0
         )
     """)
-    db.execute("DELETE FROM _types_source_warmup")
-    db.execute("""
-        INSERT INTO _types_source_warmup (source_id, is_warmup_only)
-        SELECT source_id, 1
-        FROM _raw_sources
-        WHERE message_count < ?
-    """, (WARMUP_MESSAGE_THRESHOLD,))
+    db.commit()
+    # Read first, then write only what changed: the write lock is held briefly.
+    now = {r[0] for r in db.execute("SELECT source_id FROM _raw_sources WHERE message_count < ?",
+                                    (WARMUP_MESSAGE_THRESHOLD,))}
+    was = {r[0]: r[1] for r in db.execute("SELECT source_id, is_warmup_only FROM _types_source_warmup")}
+    db.executemany("DELETE FROM _types_source_warmup WHERE source_id = ?", [(s,) for s in was.keys() - now])
+    db.executemany("INSERT OR REPLACE INTO _types_source_warmup (source_id, is_warmup_only) VALUES (?, 1)",
+                   [(s,) for s in now if was.get(s) != 1])
     db.commit()
 
     warmup_count = db.execute(
@@ -73,7 +74,7 @@ def reembed_sources(db):
     """Re-embed _raw_sources from prompt + response chunks only.
 
     Selective pooling: mean-pool of ALL chunks converges every session
-    toward 'generic Claude Code session' (median pairwise sim 0.61). Filtering
+    toward 'generic Claude Code session'. Filtering
     to user_prompt + assistant captures human intent and agent reasoning —  the
     actual topical content. Tool calls, Read results, Edit diffs are structural
     and already captured in edge tables.
@@ -94,28 +95,18 @@ def reembed_sources(db):
     # Null out any chunk embeddings with wrong dimension (e.g. legacy 384d MiniLM).
     # The worker re-embeds NULL chunks at the configured dim on its next cycle.
     #
-    # THIS DELETED 944,612 EMBEDDINGS ON 2026-07-16. The cell had no
-    # 'embedding_dim' key, so `or STORE_DIM` fell back to the module constant
-    # (128 → 512 bytes) while every stored vector was 3072 bytes (768d fp32).
-    # "Null the wrong-dimension rows" then matched EVERY row in the cell.
-    #
-    # Worse, it could not converge: the tick's sweep re-embedded at 768d, the next
-    # cycle nulled them again for not being 512, forever — an embed→wipe loop that
-    # burned the tick and looked like "the backlog never drains".
-    #
-    # Two rules now, both from the same principle — a destructive migration that
-    # cannot establish its target must do NOTHING, not guess:
-    #   1. No 'embedding_dim' in _meta → skip. A module constant is not evidence
-    #      about what THIS cell stores. ("Never infer vector space from width",
-    #      260714-0153 — and never infer the width itself from a global default.)
-    #   2. If the cleanup would wipe most of the column, refuse and say so. A
-    #      legacy-dim cleanup is meant to catch a residue; matching ~everything
-    #      means the premise is wrong, not that the cell is entirely legacy.
+    # The width is read only from this cell's _meta: a module constant says
+    # nothing about what the cell stores, and a wrong value would make this null
+    # every vector, again after each re-embed. A destructive step that cannot
+    # establish its target must do NOTHING:
+    #   1. No 'embedding_dim' in _meta → skip.
+    #   2. If the cleanup would wipe most of the column, refuse and say so. It is
+    #      meant to catch a residue; matching ~everything means the premise is
+    #      wrong.
     _dim_meta = get_meta(db, 'embedding_dim')
     if not _dim_meta:
         print("  Skipping legacy-dim cleanup: _meta.embedding_dim is unset, so the "
-              "target width is unknown. Refusing to guess (a STORE_DIM fallback "
-              "here nulled 944,612 live vectors on 2026-07-16).")
+              "target width is unknown, and a wrong guess would remove vectors.")
         sys.stdout.flush()
     else:
         try:
@@ -135,7 +126,7 @@ def reembed_sources(db):
                 print(f"  REFUSING legacy-dim cleanup: it would null {_wrong} of "
                       f"{_have} embeddings ({100.0 * _wrong / _have:.0f}%). A "
                       f"cleanup that matches most of the column means "
-                      f"embedding_dim={target_dim} disagrees with what this cell "
+                      f"embedding_dim={target_dim} disagrees with what this database "
                       f"actually stores — fix the metadata, do not wipe the data.")
                 sys.stdout.flush()
             else:
@@ -145,7 +136,7 @@ def reembed_sources(db):
                 """, (target_bytes,)).rowcount
                 # Commit unconditionally: this UPDATE is a full scan that takes the
                 # write lock whether or not it matches a row, so committing only
-                # `if nulled` left the lock open through everything below.
+                # `if nulled` leaves the lock open through everything below.
                 db.commit()
                 if nulled:
                     print(f"  Nulled {nulled} chunks with wrong embedding dimension "
@@ -170,10 +161,8 @@ def reembed_sources(db):
     sources = db.execute("SELECT source_id FROM _raw_sources").fetchall()
     updated = 0
     skipped = 0
-    # Hold the write lock for the WRITES, not for the reads and numpy between them.
-    # One transaction across the whole pooling loop held it ~13s (measured against a
-    # consistent snapshot with a concurrent writer); enrichment shares the daemon's
-    # single connection today, so nothing contended and nothing complained.
+    # Hold the write lock for the WRITES, not for the reads and numpy between them:
+    # one transaction across the whole pooling loop holds it for many seconds.
     #
     # Source embeddings are enrichment — recomputed every cycle — so a partial flush
     # is not a torn write, just a mix of this cycle's and last cycle's vectors, which
@@ -517,14 +506,13 @@ def rebuild_file_graph(db):
         communities[comm_id] += 1
     print(f'  {len(communities)} communities, {len(hubs)} hubs')
 
+    # Worked out whole before the first write, so the lock is held briefly.
+    rows = [(node, partition.get(node), pr.get(node, 0.0),
+             1 if node in hubs else 0, len(session_files.get(node, set())))
+            for node in G.nodes()]
     db.execute("DROP TABLE IF EXISTS _enrich_file_graph")
     db.execute(CREATE_TABLE)
-    for node in G.nodes():
-        db.execute(
-            "INSERT INTO _enrich_file_graph VALUES (?,?,?,?,?)",
-            (node, partition.get(node), pr.get(node, 0.0),
-             1 if node in hubs else 0, len(session_files.get(node, set())))
-        )
+    db.executemany("INSERT INTO _enrich_file_graph VALUES (?,?,?,?,?)", rows)
     db.commit()
     row_count = G.number_of_nodes()
     log_op(db, 'build_file_graph', '_enrich_file_graph',

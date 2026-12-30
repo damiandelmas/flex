@@ -134,9 +134,8 @@ def index(
         if 'model not found' in str(e).lower() or 'embedding model' in str(e).lower():
             import sys
             print(
-                f"[flex] Embedding model not found. Run 'flex init' first to download it,\n"
-                f"       or set NOMIC_API_KEY for cloud embedding.\n"
-                f"       Cell created at {_cell_meta.get(id(db), {}).get('path', '?')} with {len(chunks)} chunks (unembedded).",
+                f"[flex] Embedding model not found. Run 'flex init' first to download it.\n"
+                f"       Database created at {_cell_meta.get(id(db), {}).get('path', '?')} with {len(chunks)} chunks (unembedded).",
                 file=sys.stderr
             )
         else:
@@ -387,7 +386,6 @@ def embed(db: sqlite3.Connection, batch_size: int = 64, enrich_fn=None) -> int:
     Args:
         enrich_fn: Optional callable(str) -> str that transforms content
             before embedding without modifying stored content.
-            Example: keyword_enrich.enrich_content for YAKE prefix.
 
     Returns number of chunks embedded.
     """
@@ -556,15 +554,26 @@ def _make_chunk_id(source_id: str, position: int, content: str) -> str:
     return f"{source_id}:{position}:{content_hash}"
 
 
+def _compiled_from(cell: Path) -> Optional[str]:
+    """The folder a database was compiled from, where it says so."""
+    from contextlib import closing
+    try:
+        with closing(sqlite3.connect(f"file:{cell}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT value FROM _meta WHERE key = 'compiled_from'").fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+
+
 def _register_extra_commands(sub):
     import sys
     compile_p = sub.add_parser(
         "compile",
-        help="Compile a folder into a Flex cell",
+        help="Compile a folder into a Flex database",
         description=(
-            "Compile source material into a searchable Flex cell. "
-            "This creates the cell substrate; @index is the separate "
-            "navigational surface exposed by cells that provide one."
+            "Compile source material into a searchable Flex database. "
+            "This creates the database substrate; @index is the separate "
+            "navigational surface exposed by databases that provide one."
         ),
     )
     compile_p.add_argument("path", help="Path to folder")
@@ -581,6 +590,15 @@ def _register_extra_commands(sub):
             sys.exit(1)
         name = args.name or path.name.replace('-', '_').replace(' ', '_').lower()
 
+        held = resolve_cell(name)
+        if held is not None:        # compiling again is for the folder it was made from; anything else would be written into
+            from flex.registry import get_cell_metadata
+            made_from = (get_cell_metadata(name) or {}).get("corpus_path") or _compiled_from(held)
+            if not made_from or Path(made_from).resolve() != path:
+                print(f"Error: a database called {name} is already here and was not made from {path}; nothing was changed. "
+                      "Choose another name with --name.", file=sys.stderr)
+                sys.exit(1)
+
         # Route to markdown module for folders with .md files
         if path.is_dir() and list(path.rglob('*.md')):
             try:
@@ -589,6 +607,10 @@ def _register_extra_commands(sub):
                 desc = args.description or f"{name} — {cell_type} vault"
                 compile_vault(path, name=name, cell_type=cell_type,
                               description=desc, exclude=args.exclude or None)
+                db = open_cell(str(resolve_cell(name)))
+                set_meta(db, "compiled_from", str(path))
+                db.commit()
+                db.close()
                 return
             except ImportError:
                 pass  # markdown module not available, fall through to sdk.index
@@ -596,11 +618,13 @@ def _register_extra_commands(sub):
         desc = args.description or f"{name} — indexed from {path}"
         print(f"Indexing {path} as '{name}'...")
         db = index(name, path, description=desc)
+        set_meta(db, "compiled_from", str(path))
+        db.commit()
         chunks = db.execute("SELECT COUNT(*) FROM _raw_chunks").fetchone()[0]
         sources = db.execute("SELECT COUNT(*) FROM _raw_sources").fetchone()[0]
         db.close()
         print(f"  {chunks} chunks from {sources} sources")
-        print(f"  Query: flex search --cell {name} \"@orient\"")
+        print(f"  Query: flex search --database {name} \"@orient\"")
 
     compile_p.set_defaults(func=cmd_compile)
 

@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -153,6 +154,25 @@ def _url_identity():
         _IDENTITIES.url = identity
     return identity
 
+_REPO_OF: dict = {}         # folder -> (when it was asked, the repository it is in or "")
+_REPO_KEPT_S = 60
+
+
+def _repo_of(folder: str) -> str:
+    """The top folder of the git repository around a folder, or "".
+
+    Every tool call asks, and nearly all of a session's are made from one folder:
+    asking git each time would be a large part of loading a history.
+    """
+    now = time.monotonic()
+    known = _REPO_OF.get(folder)
+    if known is None or now - known[0] > _REPO_KEPT_S:
+        found = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, timeout=5)
+        known = _REPO_OF[folder] = (now, found.stdout.strip() if found.returncode == 0 else "")
+    return known[1]
+
+
 def _is_git_tracked(file_path: str, repo: str) -> bool:
     """Check if a file is tracked by git (not just in a git repo)."""
     if not file_path or not repo:
@@ -189,14 +209,10 @@ def _get_git_info(file_path: str, cwd: str = "", tool: str = "") -> dict:
         else:
             repo_dir = os.path.dirname(check_path)
 
-        repo_result = subprocess.run(
-            ["git", "-C", repo_dir, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=5
-        )
-        if repo_result.returncode != 0:
+        repo = _repo_of(repo_dir)
+        if not repo:
             return result
 
-        repo = repo_result.stdout.strip()
         result["repo"] = repo
 
         if file_path and os.path.isfile(file_path):

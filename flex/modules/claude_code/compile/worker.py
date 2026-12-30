@@ -6,16 +6,16 @@ Scans ~/.claude/projects/ for JSONL session files, syncs new content
 into the claude_code cell, embeds chunks, and runs enrichment.
 """
 
+import glob
 import hashlib
 import os
 import re
 import sqlite3
 import json
-import subprocess
 import time
 import sys
 import struct
-import threading
+from itertools import chain
 from pathlib import Path
 from datetime import datetime
 
@@ -23,59 +23,18 @@ import uuid as _uuid
 from flex.registry import resolve_cell, register_cell, FLEX_HOME
 from flex.core import log_op
 from flex.views import install_views
-from flex.onnx.embed import STORE_DIM, get_model, encode
+from flex.onnx.embed import STORE_DIM, encode
 from flex.modules.claude_code.compile.soft_detect import detect_file_ops
 from flex.modules.claude_code.compile.scope import excluded_tool as _excluded_tool
 from flex.compile.edges_schema import ensure_edges_source, ensure_edges_delegations
-_secondary_cell_drainer = None
-_corpus_drainer = None
-_corpus_path_drainer = None
-_corpus_graph_refresher = None
-try:
-    from flex.modules.engines import drain_local_cells as _secondary_cell_drainer
-    from flex.modules.engines import drain_corpus as _corpus_drainer
-    from flex.modules.engines import drain_corpus_paths as _corpus_path_drainer
-    from flex.modules.engines import refresh_corpus_graphs as _corpus_graph_refresher
-except ImportError:
-    pass
+from flex.modules.claude_code.compile.session_files import (
+    ensure_session_files, is_session_file, scan_session_files, store_beside, store_file)
 
-# The aggregate lifecycle integration is optional. The filesystem compiler owns
-# a narrow fallback so watched cells still receive event invalidations and
-# periodic reconciliation in minimal installations.
-_filesystem_scanner = None
-_filesystem_path_drainer = None
-try:
-    from flex.modules.fs.compile.worker import (
-        drain_filesystem_invalidations as _filesystem_path_drainer,
-        scan_filesystem_cells as _filesystem_scanner,
-    )
-except ImportError:
-    pass
-
-_markdown_scanner = None
-try:
-    from flex.modules.markdown.compile.worker import scan_markdown_cells as _markdown_scanner
-except ImportError:
-    pass
-
-# Reserved compatibility seam for the retired aggregate coding-agent scanner.
-# The public worker no longer owns that broad scan, but keeping the optional
-# symbol makes lifecycle integrations able to disable every scanner uniformly.
-_coding_agent_scanner = None
-
-FILESYSTEM_RECONCILE_INTERVAL = float(
-    os.environ.get("FLEX_CORPUS_RECONCILE_INTERVAL_S", "45")
-)
-
-# Capture parses; the bounded per-tick sweep embeds. Embedding is slow by nature
-# (sequence length is the wall — ~30-46 chunks/s regardless of device or thread
-# count) and it ran INSIDE capture, holding the single tick loop for as long as it
-# took. Every later phase — the NULL sweep, the corpus reconcile, enrichment — sits
-# behind capture in the loop, so one large session froze the whole engine: cells
-# stopped refreshing for three days while the worker burned 4 cores and said nothing.
-# The sweep already exists and is already budgeted for exactly this ("a large backlog
-# cannot monopolize the 2s loop"); capture was the one path violating that contract.
-# Set FLEX_CAPTURE_INLINE_EMBED=1 to restore the pre-0.52 inline behavior.
+# Capture parses; the bounded per-tick sweep embeds. Embedding is slow (sequence
+# length is the wall, whatever the device or thread count), and the tick loop is
+# single: embedding inside capture would hold every later phase behind it (the
+# NULL sweep, the corpus reconcile, enrichment) while one large session runs.
+# Set FLEX_CAPTURE_INLINE_EMBED=1 to embed during capture.
 CAPTURE_INLINE_EMBED = os.environ.get("FLEX_CAPTURE_INLINE_EMBED", "").lower() in ("1", "true", "yes")
 
 # First batch of a deadline-bounded sweep, before throughput has been measured.
@@ -83,50 +42,37 @@ CAPTURE_INLINE_EMBED = os.environ.get("FLEX_CAPTURE_INLINE_EMBED", "").lower() i
 # and a full-size probe overruns the entire budget before learning the rate.
 _EMBED_PROBE_BATCH = int(os.environ.get("FLEX_EMBED_PROBE_BATCH", "8"))
 
+# In a timed sweep a text longer than this waits until the shorter ones are done,
+# and is then embedded this many windows at a time, each saved as it is made. In
+# one piece, a very long text starts again at every turn, and nothing behind it
+# is embedded.
+LONG_TEXT_CHARS = 16_000
+LONG_TEXT_WINDOWS = 4
+
 try:
     from flex.modules.soma.compile import enrich as soma_enrich
     from flex.modules.soma.compile import insert_edges as soma_insert_edges
     from flex.modules.soma.compile import ensure_tables as soma_ensure_tables
-    from flex.modules.soma.manage.heal import heal as soma_heal
 except ImportError:
     soma_enrich = None
     soma_insert_edges = None
     soma_ensure_tables = None
-    soma_heal = None
-
-# Enrichment modules — optional, graceful degradation when absent
-try:
-    from flex.modules.claude_code.manage.enrich_summary import run as run_fingerprints
-except ImportError:
-    run_fingerprints = None
-
-try:
-    from flex.modules.claude_code.manage.enrich_repo_project import run as run_repo_project
-except ImportError:
-    run_repo_project = None
-
-try:
-    from flex.modules.claude_code.manage.rebuild_all import (
-        rebuild_source_graph, rebuild_warmup_types, reembed_sources,
-        rebuild_community_labels, rebuild_file_graph, rebuild_delegation_graph,
-        rebuild_chunk_rollup,
-    )
-except ImportError:
-    rebuild_source_graph = None
-    rebuild_warmup_types = None
-    reembed_sources = None
-    rebuild_community_labels = None
-    rebuild_file_graph = None
-    rebuild_delegation_graph = None
-    rebuild_chunk_rollup = None
 
 CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 
-# Reconciliation cadence when filesystem events are enabled (flex.watch owns
-# the same default for the observer side — kept here too so worker.py has no
-# hard import-time dependency on flex.watch, whose Watcher/observer machinery
-# imports watchdog lazily).
-DEFAULT_RECONCILE_INTERVAL = 60.0
+
+def other_claude_homes() -> list[Path]:
+    """Claude homes beside ~/.claude, such as a second account's (CLAUDE_CONFIG_DIR):
+    the setting claude_homes. Read by the periodic pass; events come from ~/.claude only."""
+    from flex import settings
+    return [Path(h) for p in settings.get("claude_homes", "claude_code") for h in sorted(glob.glob(os.path.expanduser(str(p))))]
+
+
+def _project_roots() -> list[Path]:
+    """Every projects folder once: an account's may be a link to ~/.claude's."""
+    others = (h / "projects" for h in other_claude_homes())
+    return [CLAUDE_PROJECTS, *(p for p in others if p.is_dir() and not p.is_symlink())]
+
 
 # Warmup threshold — imported at module level for fast per-session checks
 try:
@@ -156,9 +102,10 @@ def _update_warmup(conn: sqlite3.Connection, session_id: str):
     """, (session_id, is_warmup))
 
 
-# View directory resolution for auto-sync (user library takes precedence over stock)
-_USER_VIEW_DIR  = FLEX_HOME / 'views' / 'claude_code'
-_STOCK_VIEW_DIR = Path(__file__).parent.parent / 'stock' / 'views'
+# Views over Claude Code's own records (_raw_entries). Kept apart from stock/views,
+# which the pi and codex cells inherit (views_from) and which
+# have no _raw_entries; installed only here, on claude_code.
+_NATIVE_VIEW_DIR = Path(__file__).parent.parent / 'stock' / 'native-views'
 
 # Session index cache: {project_dir_str: {session_id: {"summary": ..., "firstPrompt": ...}}}
 _index_cache: dict[str, dict] = {}
@@ -196,7 +143,7 @@ _TARGET_FILE_KEYS = {
 }
 # Input keys that carry a path, tried in order for any tool not named above
 # (MCP file tools, LS, future tools). The call's own key names decide, not a
-# fixed list of seven tools.
+# fixed list of tools.
 _PATH_INPUT_KEYS = ('file_path', 'notebook_path', 'path', 'filepath', 'file')
 
 
@@ -231,34 +178,11 @@ def _tool_target_file(tool_name: str, tool_input) -> str | None:
 # Tools that launch a subagent. Claude Code renamed Task to Agent; both carry
 # the same input and the same agentId result.
 _DELEGATING_TOOLS = ('Task', 'Agent')
+# Tools whose content identity is the file on disk once they have run.
+_FILE_TOOLS = ('Write', 'Edit', 'MultiEdit', 'Read')
 
 # Global embedder — stays warm
 _embedder = None
-
-
-def _daemon_encode(texts, **kwargs):
-    """Legacy/default encoder honoring the daemon's single-owner boundary."""
-    from flex.semantic_client import encode_via_service, service_only_enabled
-    if service_only_enabled():
-        return encode_via_service(
-            texts,
-            model="minilm",
-            mode="document",
-            dim=STORE_DIM,
-        )
-    return encode(texts, **kwargs)
-
-
-def get_embedder():
-    """Lazy-load ONNX embedding model."""
-    global _embedder
-    if _embedder is None:
-        print("[worker] Loading ONNX embedding model...", file=sys.stderr)
-        _embedder = get_model()
-        # Warm up
-        encode("warmup")
-        print("[worker] Model loaded.", file=sys.stderr)
-    return _embedder
 
 
 def serialize_f32(vector) -> bytes:
@@ -530,18 +454,18 @@ def _ensure_core_tables(conn: sqlite3.Connection):
             parent_uuid TEXT,
             is_sidechain INTEGER,
             entry_uuid TEXT,
-            branch_id INTEGER DEFAULT 0
+            branch_id INTEGER DEFAULT 0,
+            origin TEXT,    -- who a user line is from, and the agent that
+            sender TEXT     -- signed it: manage/speaker.py
         );
-        -- Index the mask path: type(...) resolves to _types_message.type. Without
-        -- this it is a full SCAN (~33ms on 551K); with it, a covering range seek
-        -- (~2ms). Pays off only when the mask queries this base table directly,
+        -- A filter on the type of a message seeks here and does not scan the
+        -- table. It pays off only when the query reads this base table directly,
         -- not via the chunks view (which CASE-computes type and can't use it).
         CREATE INDEX IF NOT EXISTS idx_types_message_type ON _types_message(type);
 
         -- Every "recent activity" query (the digest preset, freshness checks) filters
         -- _raw_chunks.timestamp through the messages/chunks views, which start FROM
-        -- _raw_chunks with nothing to prune on. Without this it is a full SCAN: measured
-        -- 48.8s on codex (929K rows) and 93.0s on claude_code (1.05M) -> 0.14s / 0.22s.
+        -- _raw_chunks with nothing to prune on. Without this each one scans the table.
         CREATE INDEX IF NOT EXISTS idx_raw_chunks_timestamp ON _raw_chunks(timestamp);
 
         -- 1:1 rollup of _edges_file_identity (1:many) + _edges_delegations,
@@ -612,6 +536,19 @@ def _ensure_core_tables(conn: sqlite3.Connection):
             content_rowid='rowid'
         );
     """)
+    # Session listing filters and orders _raw_sources by start or end time.
+    # The table holds one row per session, so these build in about a second on a
+    # live cell.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_sources_start_time ON _raw_sources(start_time)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_sources_end_time ON _raw_sources(end_time)")
+    # A time window read from the index alone, without the wide rows. On a live
+    # cell it reads every chunk and holds the write lock for minutes, so it is
+    # created here only while _raw_chunks is empty; a populated cell gets it by
+    # hand in a quiet hour.
+    if conn.execute("SELECT NOT EXISTS (SELECT 1 FROM _raw_chunks)").fetchone()[0]:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_chunks_timestamp_id ON _raw_chunks(timestamp, id)"
+        )
     ensure_edges_source(conn, 'claude-code')
     ensure_edges_delegations(conn)
     # FTS triggers — can't use IF NOT EXISTS, so check first
@@ -632,14 +569,12 @@ def _ensure_core_tables(conn: sqlite3.Connection):
             END;
         """)
 
-    # Scope the FTS update trigger to `content` (migration — the block above is
-    # guarded on trigger existence, so a DDL edit alone is inert on every cell
-    # already on disk). Unscoped, it fires on ANY column update, so the embed
-    # sweep's `UPDATE _raw_chunks SET embedding=?` re-tokenized the full chunk
-    # into FTS: 1 FTS write per chunk became 3 (insert, then delete+reinsert).
-    # That was survivable while the sweep only caught orphans; now that it is the
-    # steady-state embed path it would be the norm. FTS indexes content — an
-    # embedding write is not a content change.
+    # Scope the FTS update trigger to `content` (a migration: the block above is
+    # guarded on trigger existence, so a DDL edit alone does not reach a database
+    # that has the trigger). Unscoped, it fires on ANY column update, so the embed
+    # sweep's `UPDATE _raw_chunks SET embedding=?` re-tokenizes the full chunk
+    # into FTS: 1 FTS write per chunk becomes 3 (insert, then delete+reinsert).
+    # FTS indexes content; an embedding write is not a content change.
     au_sql = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='raw_chunks_au'"
     ).fetchone()
@@ -728,9 +663,8 @@ def _ensure_content_tables(conn: sqlite3.Connection):
             conn.execute("INSERT INTO content_fts(content_fts) VALUES('rebuild')")
 
 
-
 def _store_content_raw(conn: sqlite3.Connection, chunk_id: str, raw,
-                       tool_name: str, ts: int):
+                       tool_name: str, ts: int, role: str | None = None):
     """Store raw content — no size cap. SHA-256 dedup.
 
     ``raw`` is text or the exact bytes of the source. The hash is always over
@@ -760,10 +694,13 @@ def _store_content_raw(conn: sqlite3.Connection, chunk_id: str, raw,
     )
     # ordinal = capture order within the chunk; role labels what the body IS.
     # One chunk may carry several bodies: call args, the payload, then exit status.
+    # The caller says so where it knows: thinking can stand before the call args.
     ordinal = conn.execute(
         "SELECT COUNT(*) FROM _edges_raw_content WHERE chunk_id = ?", (chunk_id,)
     ).fetchone()[0]
-    if tool_name in ('_file_backup', '_file_snapshot'):
+    if role:
+        pass
+    elif tool_name in ('_file_backup', '_file_snapshot'):
         role = 'backup'
     elif tool_name and tool_name.endswith('_end'):
         role = 'status'
@@ -920,6 +857,25 @@ def _normalize_tool_result(content) -> str | None:
                 parts.append(item)
         return '\n'.join(parts) if parts else None
     return None
+
+
+def _result_as_sent(content) -> str:
+    """What a call returned, whole. A part that is not text stands as its JSON, a picture without its data,
+    which the line itself holds. A result without anything in it is empty, and not missing."""
+    if not isinstance(content, list):
+        return content if isinstance(content, str) else ''
+    parts = []
+    for item in content:
+        if isinstance(item, dict) and item.get('type') == 'text':
+            parts.append(item.get('text') or '')
+        elif isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            source = item.get('source')
+            if isinstance(source, dict) and source.get('type') == 'base64' and 'data' in source:
+                item = {**item, 'source': {k: v for k, v in source.items() if k != 'data'}}
+            parts.append(json.dumps(item, ensure_ascii=False))
+    return '\n'.join(parts)
 
 
 def _is_missing_table_error(exc: sqlite3.OperationalError, table: str) -> bool:
@@ -1096,9 +1052,383 @@ def insert_chunk_atom(
     return inserted_new
 
 
+# The calls a line's results name, read from its own JSON. Text quoted inside a
+# message carries escaped quotes and cannot match.
+SYNC_SLICE_S = 1.0
+# A last line with no newline is still being written. If its file has not
+# changed for this long, its writer stopped there and it is kept as it stands.
+UNFINISHED_LINE_S = 60
+SYNC_SLICE_BYTES = 16 << 20
+LOOK_BACK_BYTES = 4 << 20
+_UUID_RE = re.compile(r'"uuid":\s*"([^"\\]+)"')
+_CALL_NAMED_RE = re.compile(r'"(?:tool_use_id|parentToolUseID)":\s*"([^"\\]+)"')
+
+
+def _lines_behind(jsonl_path, line: int, byte: int, window: int) -> list:
+    """The whole lines in the last `window` bytes before `byte`, where line
+    number `line` ends: [(number, bytes)], oldest first."""
+    start = max(0, byte - window)
+    with open(jsonl_path, 'rb') as f:
+        f.seek(start)
+        data = f.read(byte - start)
+    rows = data.split(b'\n')
+    if data.endswith(b'\n'):
+        rows.pop()
+    if start:
+        rows = rows[1:]         # the window opens inside a line
+    return list(enumerate(rows, line - len(rows) + 1))
+
+
+def _calls_before(jsonl_path, line: int, byte: int, wanted: set) -> dict:
+    """The calls named in `wanted` that stand in the file before `byte`.
+
+    A result usually arrives in a later sync than its call. The file is where
+    the pair is written, so the call is found there, looking back further each
+    time one is missing: {id: (line, name, input, cwd, uuid, line and block)}.
+    """
+    found, window = {}, LOOK_BACK_BYTES
+    while True:
+        missing = {i: i.encode() for i in wanted if i not in found}
+        for n, raw in _lines_behind(jsonl_path, line, byte, window):
+            if b'"tool_use"' not in raw or not any(w in raw for w in missing.values()):
+                continue
+            # Only when the whole file holds no original is a copy the call.
+            for item in _calls_on(raw, copies=window >= byte):
+                if item.get('id') in missing and not (item['id'] in found and json.loads(raw).get('copyOf')):
+                    entry = json.loads(raw)
+                    content = entry['message']['content']
+                    found[item['id']] = (n, item.get('name', 'unknown'), item.get('input') or {},
+                                         entry.get('cwd', ''), entry.get('uuid') or '',
+                                         call_chunk_id(str(n), content, content.index(item)))
+        if len(found) == len(wanted) or window >= byte:
+            return found
+        window *= 8
+
+
+def _entry_type(line) -> str | None:
+    try:
+        return json.loads(line).get('type')
+    except (ValueError, AttributeError):
+        return None
+
+
+def _calls_on(line, copies: bool = False) -> list:
+    """The tool calls an assistant line makes. Claude Code also logs each request
+    it sends (`api-request-blob`), which repeats earlier calls: those are copies.
+    So is a line a compaction wrote again (copyOf), whose result belongs on the first."""
+    try:
+        entry = json.loads(line)
+        if entry.get('type') != 'assistant' or (entry.get('copyOf') and not copies):
+            return []
+        content = (entry.get('message') or {}).get('content')
+    except (ValueError, AttributeError):
+        return []
+    return [i for i in content if isinstance(i, dict) and i.get('type') == 'tool_use'
+            ] if isinstance(content, list) else []
+
+
+def call_chunk_id(line_id: str, content: list, k: int) -> str:
+    """The id of the call that is block k of a line. A line is normally one block
+    and the call has the line's id; beside text, which keeps that id, or after
+    another call, the call's id is the line's and its block number."""
+    blocks = [b if isinstance(b, dict) else {} for b in content]
+    first = next(i for i, b in enumerate(blocks) if b.get('type') == 'tool_use')
+    text = '\n'.join(b.get('text') or '' for b in blocks if b.get('type') == 'text')
+    return line_id if k == first and not text else f"{line_id}:{k}"
+
+
+def _call_text(tool_name: str, tool_input: dict, target_file: str | None) -> str:
+    """What is searched of a call: its tool, its target and what it carried."""
+    parts = [tool_name]
+    if target_file:
+        parts.append(target_file)
+    named = {'Bash': 'command', 'Grep': 'pattern', 'Glob': 'pattern',
+             'WebFetch': 'url', 'WebSearch': 'query'}.get(tool_name)
+    if tool_name in _DELEGATING_TOOLS:
+        named = 'prompt'
+    if named and tool_input.get(named):
+        parts.append(tool_input[named])
+    # Every other string the call carried is searchable too (Edit new text,
+    # TodoWrite items, MCP and Skill arguments): the named field above is not a
+    # list of what counts.
+    for extra in _input_strings(tool_input):
+        if extra not in parts:
+            parts.append(extra)
+    return ' '.join(parts)
+
+
+def _snapshots_before(jsonl_path, line: int, byte: int, message_ids: set) -> list:
+    """The file-history snapshots shortly before `byte` taken for these messages.
+    A snapshot is written a few lines before its message, and another message
+    can become a chunk between the two."""
+    found = []
+    for n, raw in _lines_behind(jsonl_path, line, byte, LOOK_BACK_BYTES):
+        if b'"file-history-snapshot"' in raw:
+            try:
+                entry = json.loads(raw)
+                about = entry.get('messageId') or (entry.get('snapshot') or {}).get('messageId')
+            except (ValueError, AttributeError):
+                continue
+            if about in message_ids:
+                found.append((n, raw.decode('utf-8', errors='replace') + '\n', None))
+    return found
+
+
+def _byte_after(conn, session_id: str, jsonl_path, line: int) -> int:
+    """Where line number `line` ends in the file, from the last sync's note when
+    it is about this line, else by reading up to it."""
+    if not line:
+        return 0
+    try:
+        row = conn.execute("SELECT resume_line, resume_byte FROM _session_file_state "
+                           "WHERE session_id = ? AND path = ?", (session_id, str(jsonl_path))).fetchone()
+    except sqlite3.OperationalError:
+        row = None              # a cell that keeps no file state
+    with open(jsonl_path, 'rb') as f:
+        if row and row[0] == line and row[1]:
+            f.seek(row[1] - 1)
+            if f.read(1) == b'\n':
+                return row[1]
+            f.seek(0)
+        return sum(len(raw) for _, raw in zip(range(line), f))
+
+
+def typed_while_working(entry: dict) -> str | None:
+    """What a person or another agent said while the agent worked, or None.
+
+    Claude Code puts it into the running turn as an attachment and writes no
+    user line for it. Notices and copies of an earlier conversation come the
+    same way and are told apart by their origin.
+    """
+    if entry.get('type') != 'attachment':
+        return None
+    a = entry.get('attachment')
+    if not isinstance(a, dict) or a.get('type') != 'queued_command':
+        return None
+    origin = a.get('origin')
+    kind = origin.get('kind') if isinstance(origin, dict) else origin
+    # An order from the agent above, or a report or message from another one.
+    if kind not in ('coordinator', 'peer') and (
+            a.get('commandMode') != 'prompt' or kind not in (None, 'human') or a.get('isMeta') or entry.get('isMeta')):
+        return None
+    prompt = a.get('prompt')
+    if isinstance(prompt, list):
+        prompt = '\n'.join(b.get('text', '') for b in prompt
+                           if isinstance(b, dict) and b.get('type') == 'text')
+    return prompt if isinstance(prompt, str) and prompt.strip() else None
+
+
+def _queued_chunk(session_id: str, line: int, entry: dict, text: str, ts) -> dict:
+    return {
+        'id': f"{session_id}_{line}", 'doc_id': session_id, 'chunk_number': line,
+        'type': 'user_prompt', 'role': 'user', 'content': text, 'timestamp': ts,
+        'tool_name': None, 'target_file': None, 'success': None,
+        'cwd': entry.get('cwd') or None, 'git_branch': entry.get('gitBranch'),
+        'parent_uuid': entry.get('parentUuid'), 'entry_uuid': entry.get('uuid'),
+        'is_sidechain': 1 if entry.get('isSidechain') else 0,
+    }
+
+
+BRANCH_LOOK_BACK = 300       # lines; a rewind further back than this is seen by its missing parent
+
+
+def branches_of(lines) -> dict:
+    """{line: line of the prompt that was replaced} for every line that no longer stands.
+
+    lines are (line, uuid, parent, is_message, is_prompt, is_side) in order. What
+    stands is what the agent last saw: the path from the last message back
+    through its parents. A prompt beside that path was replaced, with all that
+    followed it, whatever took its place. Calls made together and their results
+    also lie beside the path; they were seen, and are no branch. A replaced part
+    is read the same way, so a rewind inside it is told apart too.
+    """
+    at, up, down = {}, {}, {}
+    for row in lines:
+        at.setdefault(row[1], row)          # a line written twice counts at its first place
+    for uuid, row in at.items():
+        if row[2] in at and row[2] != uuid:
+            up[uuid] = row[2]
+            down.setdefault(row[2], []).append(uuid)
+
+    def under(top):
+        found, todo = {top}, [top]
+        while todo:
+            for kid in down.get(todo.pop(), ()):
+                if kid not in found:
+                    found.add(kid)
+                    todo.append(kid)
+        return found
+
+    replaced = {}
+    todo = [(top, None) for top in at if top not in up]
+    while todo:
+        top, head = todo.pop()
+        part = under(top)
+        for uuid in part:
+            if head is not None:
+                replaced[at[uuid][0]] = head
+        said = [at[u] for u in part if at[u][3]]
+        if not said:
+            continue
+        main = [r for r in said if not r[5]]
+        step, path = max(main or said)[1], set()
+        while step in part and step not in path:
+            path.add(step)
+            step = up.get(step)
+        beside = [k for u in path for k in down.get(u, ()) if k not in path]
+        while beside:
+            uuid = beside.pop()
+            if at[uuid][4] and not (main and at[uuid][5]):
+                todo.append((uuid, at[uuid][0]))
+            else:
+                beside.extend(down.get(uuid, ()))
+    return replaced
+
+
+def _goes_on(conn, session_id: str, line: int) -> bool:
+    """Whether a line repeats an earlier one, or is the result of a call."""
+    text = conn.execute("SELECT content FROM _raw_entries WHERE source_id = ? AND line_number = ?", (session_id, line)).fetchone()[0]
+    try:
+        entry = json.loads(text)
+    except ValueError:
+        return False
+    if entry.get('copyOf'):
+        return True
+    content = (entry.get('message') or {}).get('content')
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in content)
+
+
+def _branch_lines(conn, session_id: str, first: int) -> list:
+    """(line, uuid, parent, is_message, is_prompt, is_side, branch, chunk) from a line on.
+
+    A compaction names no parent, and its logicalParentUuid may lie far back,
+    before work that was summed up and not dropped. It goes on from the message
+    before it. A line written a second time, with the uuid it had, is not that
+    message: around a compaction old results are written again.
+
+    The result of a call can come long after it, and so can a copy of it. Its
+    parent is still the call. Followed there, the path would pass over all that
+    was said since, as if it had been taken back. Where the line before it
+    already goes back to there, it goes on from that line.
+    """
+    rows, before, last, asked, at, up, prompts = [], None, None, 0, {}, {}, set()
+
+    def since_then(call):
+        """Whether the last line goes back to this call, or to one made together with it.
+
+        Of calls made together only one lies on the path. A prompt between the
+        call and that path means that it is another path's.
+        """
+        here, there = last, call
+        for _ in range(2 * len(at)):
+            if here == there:
+                return True
+            if here not in at or there not in at:
+                return False
+            if at[here] > at[there]:
+                here = up[here]
+            elif there in prompts:
+                return False
+            else:
+                there = up[there]
+        return False
+
+    for *row, compaction in conn.execute("""
+        SELECT e.line_number, e.entry_uuid, e.parent_uuid,
+               t.type IS NOT NULL,
+               e.entry_type = 'user' AND COALESCE(t.type, '') = 'user_prompt'
+                   AND CASE WHEN json_valid(e.content) THEN json_extract(e.content, '$.isMeta') END IS NOT 1,
+               COALESCE(t.is_sidechain, 0), COALESCE(t.branch_id, 0), t.chunk_id,
+               e.entry_type = 'system' AND e.parent_uuid IS NULL AND json_valid(e.content)
+                   AND json_extract(e.content, '$.subtype') = 'compact_boundary'
+        FROM _raw_entries e LEFT JOIN _types_message t ON t.chunk_id = e.source_id || '_' || e.line_number
+        WHERE e.source_id = ? AND e.line_number >= ? AND e.entry_uuid IS NOT NULL
+        ORDER BY e.line_number""", (session_id, first)):
+        if compaction:
+            row[2] = before
+        elif not row[4] and at.get(row[2], asked) < asked and _goes_on(conn, session_id, row[0]) and since_then(row[2]):
+            row[2] = last
+        if row[1] not in at:
+            at[row[1]], up[row[1]], last = row[0], row[2], row[1]
+            if row[3]:
+                before = row[1]
+            if row[4]:
+                prompts.add(row[1])
+            if row[4] or compaction:
+                asked = row[0]              # what is older than this was left behind
+        rows.append(tuple(row))
+    return rows
+
+
+def _branches_hold(rows: list, since: int) -> bool:
+    """Whether the lines from `since` on leave the stored numbers as they are.
+
+    rows are the lines just before them, and them. It may say no in vain, which
+    costs one reading of the session, but not yes in vain.
+    """
+    at = {}
+    for row in rows:
+        at.setdefault(row[1], row)
+    said = [r for r in rows if r[3]]
+    if not said:
+        return True
+    if any(r[0] < since and r[2] in at and at[r[2]][0] >= since for r in rows):
+        return False                        # a parent written after its child
+    step, path, last = (([r for r in said if not r[5]] or said)[-1])[1], set(), None
+    while step in at and step not in path:
+        path.add(step)
+        last = at[step]
+        step = last[2]
+    if step and last[0] >= since and last[0] > rows[0][0]:
+        return False                        # it goes on from somewhere further back
+    if not step and last[0] >= since and any(r[0] < since for r in rows):
+        return False                        # it begins anew
+    for row in said:
+        if row[1] in path:
+            if row[6]:
+                return False
+        elif not row[6]:
+            step, seen = row[1], set()
+            while step in at and step not in path and step not in seen:
+                seen.add(step)
+                if at[step][4] or at[step][6]:
+                    return False            # a replaced prompt, or what followed one
+                step = at[step][2]
+    return True
+
+
+def number_branches(conn: sqlite3.Connection, session_id: str, since: int | None = None,
+                    dry_run: bool = False) -> int:
+    """Number a session's branches from its lines; returns how many messages changed.
+
+    branch_id 0 is the path that stands, and each replaced prompt has a number,
+    in line order. Given the first new line, it looks at the lines around it and
+    reads the whole session only when they do not simply go on.
+    """
+    if since is not None and since > 1:
+        near = _branch_lines(conn, session_id, max(1, since - BRANCH_LOOK_BACK))
+        if near and _branches_hold(near, since):
+            return 0
+    rows = _branch_lines(conn, session_id, 1)
+    if not rows:
+        return 0                            # its lines were never kept: what is stored stays
+    replaced = branches_of([r[:6] for r in rows])
+    number = {head: n for n, head in enumerate(sorted(set(replaced.values())), 1)}
+    changed = [(number.get(replaced.get(r[0]), 0), r[7]) for r in rows
+               if r[7] and r[6] != number.get(replaced.get(r[0]), 0)]
+    if not dry_run:
+        conn.executemany("UPDATE _types_message SET branch_id = ? WHERE chunk_id = ?", changed)
+        # The other calls of a line, whose ids are the line's and a block number.
+        conn.executemany("UPDATE _types_message SET branch_id = ? WHERE chunk_id > ? || ':' AND chunk_id < ? || ';'",
+                         [(n, chunk, chunk) for n, chunk in changed])
+        conn.execute("UPDATE _raw_sources SET fork_count = ? WHERE source_id = ? AND fork_count IS NOT ?",
+                     (len(number), session_id, len(number)))
+    return len(changed)
+
 
 def sync_session_messages(session_id: str, conn: sqlite3.Connection,
-                          skip_embed: bool = False) -> int:
+                          skip_embed: bool = False, path=None,
+                          progress: dict | None = None) -> int:
     """Sync ALL chunk types from JSONL to chunk-atom tables.
 
     Single write path. One JSONL pass produces: text chunks, tool_call chunks,
@@ -1107,10 +1437,24 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
 
     Args:
         skip_embed: If True, insert chunks with embedding=NULL (for batch embed pass).
+        path: The session's file, when the caller already has it. Looking it up by
+            id uses a cached listing that does not hold a file made since.
+
+    The write lock is taken before the resume point is read, so two processes
+    syncing one session cannot both take the same lines. The caller commits, or
+    rolls back on an exception.
+
+        progress: Given a dict, the call takes at most SYNC_SLICE_BYTES and
+            SYNC_SLICE_S of parsing and sets progress['more'] when lines are
+            left, so a long backlog is stored in slices and never holds the lock
+            for long. progress['resume'] is the (line, byte) to go on from, and
+            progress['held'] the length of an unfinished last line.
     """
-    jsonl_path = find_jsonl(session_id)
+    jsonl_path = Path(path) if path is not None else find_jsonl(session_id)
     if not jsonl_path or not jsonl_path.exists():
         return 0
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
 
     # Load session title from sessions-index.json (matches VS Code sidebar)
     index = _load_session_index(jsonl_path.parent)
@@ -1131,57 +1475,50 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     """, (session_id,))
     last_num = cur.fetchone()[0]
 
-    # H7 — bound memory on pathological JSONL files. The file is read whole
-    # (raw lines, then decoded lines), so its size is a declared resource
-    # value: FLEX_SESSION_FILE_MAX_BYTES (flex/limits.py, 0 = none).  A larger
-    # file is refused, visibly: it is recorded in _ingest_debt and printed, and
-    # it is not read.
-    try:
-        _jsize = Path(jsonl_path).stat().st_size
-    except Exception:
-        return 0
-    from flex import limits as _limits
-    _max_session_bytes = _limits.declared("FLEX_SESSION_FILE_MAX_BYTES")
-    if _max_session_bytes is not None and _jsize > _max_session_bytes:
-        _reason = (f"session_file_over_declared_limit: {Path(jsonl_path).name} is "
-                   f"{_jsize} bytes, FLEX_SESSION_FILE_MAX_BYTES={_max_session_bytes}")
-        print(f"[worker] refused {_reason}", file=sys.stderr)
-        ensure_ingest_debt(conn)
-        if not conn.execute(
-            "SELECT 1 FROM _ingest_debt WHERE source_id = ? AND stage = ? AND detail = ?",
-            (session_id, 'claude_code.session_file_refused', _reason),
-        ).fetchone():
-            record_ingest_debt_reason(conn, session_id,
-                                      'claude_code.session_file_refused',
-                                      str(jsonl_path), _reason)
-        return 0
-    try:
+    # The file is read as a stream, and only lines after the last one stored are
+    # decoded and parsed, so memory follows what was added, not the file's size,
+    # and a session file of any size is indexed. A line with invalid UTF-8 is
+    # decoded with replacement characters and noted as debt once, when it is
+    # first read (its exact bytes are not representable as text).
+    start_byte = _byte_after(conn, session_id, jsonl_path, last_num)
+    _cap = None
+    if progress is not None:
+        _cap = progress.setdefault('cap', SYNC_SLICE_BYTES)
+        progress.update(more=False, held=0)
+
+    def _new_lines():
+        """Each line after the resume point: (number, text, byte where it ends)."""
         with open(jsonl_path, 'rb') as f:
-            raw_lines = list(f)
-    except Exception:
-        return 0
-    # Decode line by line: one line with invalid UTF-8 no longer fails the whole
-    # session. Such a line is decoded with replacement characters and noted as
-    # debt (its exact bytes are not representable as text).
-    lines = []
-    _invalid_utf8_lines = []
-    for _n, _b in enumerate(raw_lines, 1):
-        try:
-            lines.append(_b.decode('utf-8'))
-        except UnicodeDecodeError:
-            lines.append(_b.decode('utf-8', errors='replace'))
-            _invalid_utf8_lines.append(_n)
-    del raw_lines
-    for _n in _invalid_utf8_lines:
-        record_ingest_debt(conn, session_id, 'claude_code.invalid_utf8_line', _n,
-                           UnicodeDecodeError('utf-8', b'', 0, 1, 'invalid bytes replaced'))
+            f.seek(start_byte)
+            _end = start_byte
+            for _n, _b in enumerate(f, last_num + 1):
+                # Asked after the read: a file that was still until now may be growing under it.
+                if not _b.endswith(b'\n') and time.time() - os.fstat(f.fileno()).st_mtime < UNFINISHED_LINE_S:
+                    if progress is not None:
+                        progress['held'] = len(_b)
+                    return      # the next sync takes it whole
+                if _cap is not None and _end - start_byte >= _cap:
+                    progress['more'] = True
+                    return
+                _end += len(_b)
+                try:
+                    yield _n, _b.decode('utf-8'), _end
+                except UnicodeDecodeError:
+                    ensure_ingest_debt(conn)
+                    if not conn.execute(
+                            "SELECT 1 FROM _ingest_debt WHERE source_id = ? AND ref = ? "
+                            "AND stage = 'claude_code.invalid_utf8_line'", (session_id, str(_n))).fetchone():
+                        record_ingest_debt(conn, session_id, 'claude_code.invalid_utf8_line', _n,
+                                           UnicodeDecodeError('utf-8', b'', 0, 1, 'invalid bytes replaced'))
+                    yield _n, _b.decode('utf-8', errors='replace'), _end
 
     # Claude records launch context directly in the JSONL. Source rows are
     # created before parsing so older capture left primary_cwd empty; recover
     # it cheaply from the first explicit cwd and preserve it independently of
-    # whichever repositories the session later touches.
-    from flex.modules.claude_code.manage.session_scope import first_cwd_from_lines
-    session_cwd = first_cwd_from_lines(lines)
+    # whichever repositories the session later touches. It reads only as far
+    # as the first line that names a cwd.
+    from flex.modules.claude_code.manage.session_scope import first_cwd_from_jsonl
+    session_cwd = first_cwd_from_jsonl(jsonl_path)
     if session_cwd:
         ensure_source_exists(conn, session_id, cwd=session_cwd, title=title)
 
@@ -1196,10 +1533,31 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     tool_use_id_map = {}      # tool_use.id -> tool_name
     tool_use_to_chunk = {}    # tool_use.id -> chunk_id (for delegation resolution)
     tool_use_agent_type = {}  # tool_use.id -> subagent_type (Task spawns only)
+    tool_use_target = {}      # tool_use.id -> the file the call names
     _seen_delegations = set() # dedup: agent ids already captured from progress entries
     snapshot_hashes = {}      # messageId -> {filepath: git_blob_hash}
     all_uuids = set()         # every entry_uuid seen (for fork tree completeness)
-    ua_parent_links = []      # (entry_uuid, parent_uuid) from user/assistant only
+
+    awaiting_result = {}      # tool_use.id -> what _identify needs, for file tools
+
+    def _identify(chunk_id, tool_name, target_file, cwd, url, line, entry_uuid):
+        """Stamp file, repository and content identity for one call."""
+        if not soma_enrich:
+            return
+        try:
+            enrichment = soma_enrich({
+                'tool': tool_name, 'file': target_file, 'cwd': cwd, 'url': url,
+                'web_content': None, 'web_status': None,
+                'session': session_id, 'msg': line,
+            })
+            # File-history backup hash overrides git rev-parse
+            if target_file and target_file in snapshot_hashes.get(entry_uuid, {}):
+                enrichment['old_blob_hash'] = snapshot_hashes[entry_uuid][target_file]
+            if any(enrichment.get(k) for k in ('file_uuid', 'repo_root', 'blob_hash',
+                                               'old_blob_hash', 'content_hash', 'url_uuid')):
+                soma_items.append((chunk_id, enrichment))
+        except Exception as e:
+            print(f"[worker] SOMA enrichment error: {e}", file=sys.stderr)
 
     _ensure_content_tables(conn)
     native_records = []       # (line, type, uuid, parent_uuid, timestamp, text) of every parsed line
@@ -1207,11 +1565,56 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     error_tool_uses = set()   # tool_use ids whose result carried is_error
     status_items = []         # (tool_use_id, tool_name, json text) of toolUseResult bodies
 
-    for line_num, line in enumerate(lines, 1):
-        if line_num <= last_num:
-            continue
+    new_lines = list(_new_lines())
+    try:
+        _seen_line = conn.execute(
+            "SELECT COALESCE(MAX(line_number), 0) FROM _raw_entries WHERE source_id = ?",
+            (session_id,)).fetchone()[0]
+    except sqlite3.OperationalError:
+        _seen_line = 0
+
+    # Results whose call came in an earlier sync: restore what the call's line
+    # would have told us, so a result is stored on its call however the lines
+    # were divided.
+    _missing, _messages = set(), set()
+    if last_num:
+        for _, line, _ in new_lines:
+            # Only these bring a result. Claude Code's own records (a logged
+            # request, a data-flow record) name every earlier one again.
+            _names = _CALL_NAMED_RE.findall(line)
+            if _names and _entry_type(line) in ('user', 'progress'):
+                _missing.update(_names)
+            if '"type":"user"' in line or '"type":"assistant"' in line:
+                _messages.update(_UUID_RE.findall(line))
+        for _, line, _ in new_lines:
+            if '"tool_use"' in line:
+                _missing.difference_update(i.get('id') for i in _calls_on(line))
+    if _messages:
+        new_lines = _snapshots_before(jsonl_path, last_num, start_byte, _messages) + new_lines
+    if _missing:
+        for _tid, (_ln, _name, _input, _cwd, _uuid, _at) in _calls_before(
+                jsonl_path, last_num, start_byte, _missing).items():
+            tool_use_id_map[_tid] = _name
+            tool_use_to_chunk[_tid] = f"{session_id}_{_at}"
+            tool_use_target[_tid] = _tool_target_file(_name, _input)
+            if _name in _FILE_TOOLS and not _excluded_tool(_name):
+                awaiting_result[_tid] = (tool_use_to_chunk[_tid], _name, tool_use_target[_tid],
+                                         _cwd, None, _ln, _uuid)
+            if _name in _DELEGATING_TOOLS:
+                tool_use_agent_type[_tid] = _input.get('subagent_type')
+
+    _slice_end = time.monotonic() + SYNC_SLICE_S if progress is not None else None
+    line_ends = {}
+    for line_num, line, _line_end in new_lines:
+        # The next slice resumes after this one's last chunk, so it must have one.
+        if _slice_end is not None and new_chunks and time.monotonic() > _slice_end:
+            progress['more'] = True
+            break
+        line_ends[line_num] = _line_end
         try:
             entry = json.loads(line)
+            if not isinstance(entry, dict):
+                raise json.JSONDecodeError('not an object', line, 0)
         except json.JSONDecodeError:
             native_records.append((line_num, '_unparsed', None, None, None, line))
             continue
@@ -1224,9 +1627,6 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         _pu = entry.get('parentUuid')
         if _eu:
             all_uuids.add(_eu)
-        # Only user/assistant entries participate in fork branching
-        if entry_type in ('user', 'assistant') and _eu:
-            ua_parent_links.append((_eu, _pu))
 
         # Parse timestamp (used by all entry types)
         ts_int = int(time.time())
@@ -1254,7 +1654,7 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     backup_name = info.get('backupFileName', '')
                     if not backup_name:
                         continue
-                    # H1 — strip any directory components from the JSONL-supplied
+                    # Strip any directory components from the JSONL-supplied
                     # backupFileName before using it, and verify the resolved
                     # path stays inside the per-session backup dir.
                     _safe_name = Path(backup_name).name
@@ -1284,9 +1684,8 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                             # chunk_id, which is never inserted into
                             # _raw_chunks (this entry_type always `continue`s
                             # below, before chunk construction). Storing
-                            # under chunk_id here queued content/edges for a
-                            # chunk that would never materialize (proven
-                            # orphan mechanism, ~5% of the observed defect).
+                            # under chunk_id here would queue content/edges for a
+                            # chunk that never materializes.
                             # The backup's exact bytes: hashed as read, stored as
                             # text when valid UTF-8 and as bytes otherwise.
                             try:
@@ -1332,6 +1731,12 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     delegation_items.append((parent_chunk, spawned, ts_int, session_id, at))
             continue
 
+        # --- typed while the agent was working: a prompt like any other ---
+        queued = typed_while_working(entry)
+        if queued:
+            new_chunks.append(_queued_chunk(session_id, line_num, entry, queued, ts_int))
+            continue
+
         # --- system / other → skip ---
         if entry_type not in ('user', 'assistant'):
             continue
@@ -1346,12 +1751,12 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         content = message.get('content', [])
         text_parts = []
         thinking_parts = []
-        tool_ops_for_line = []  # (tool_name, tool_input_dict)
+        tool_ops_for_line = []  # (chunk id, what is searched of the call)
 
         if isinstance(content, str):
             text_parts.append(content)
         elif isinstance(content, list):
-            for item in content:
+            for block_num, item in enumerate(content):
                 if not isinstance(item, dict):
                     continue
                 item_type = item.get('type')
@@ -1369,8 +1774,10 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     tool_name = item.get('name', 'unknown')
                     tool_input = item.get('input', {})
                     tool_use_id = item.get('id', '')
+                    call_id = call_chunk_id(chunk_id, content, block_num)
                     tool_use_id_map[tool_use_id] = tool_name
-                    tool_use_to_chunk[tool_use_id] = chunk_id
+                    if not (entry.get('copyOf') and tool_use_id in tool_use_to_chunk):
+                        tool_use_to_chunk[tool_use_id] = call_id
                     if tool_name in _DELEGATING_TOOLS:
                         tool_use_agent_type[tool_use_id] = tool_input.get('subagent_type')
 
@@ -1380,55 +1787,40 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
 
                     # Store full tool input in _raw_content
                     raw = json.dumps(tool_input)
-                    tool_content_items.append((chunk_id, raw, tool_name, ts_int))
+                    tool_content_items.append((call_id, raw, tool_name, ts_int, 'input'))
 
                     # Extract target_file
                     target_file = _tool_target_file(tool_name, tool_input)
+                    tool_use_target[tool_use_id] = target_file
 
-                    tool_ops_for_line.append((tool_name, tool_input, target_file))
+                    tool_ops_for_line.append((call_id, _call_text(tool_name, tool_input, target_file)))
 
                     # Build tool_ops edge
                     tool_ops_items.append((
-                        chunk_id, tool_name, target_file, cwd, git_branch, True
+                        call_id, tool_name, target_file, cwd, git_branch, True
                     ))
 
-                    # SOMA enrichment
-                    if soma_enrich:
-                        try:
-                            enrichment = soma_enrich({
-                                'tool': tool_name,
-                                'file': target_file,
-                                'cwd': cwd,
-                                'url': tool_input.get('url'),
-                                'web_content': None,
-                                'web_status': None,
-                                'session': session_id,
-                                'msg': line_num,
-                            })
-                            # File-history backup hash overrides git rev-parse
-                            entry_uuid = uuid or ''
-                            if entry_uuid in snapshot_hashes and target_file and \
-                                    target_file in snapshot_hashes[entry_uuid]:
-                                enrichment['old_blob_hash'] = snapshot_hashes[entry_uuid][target_file]
-                            if any(enrichment.get(k) for k in
-                                   ('file_uuid', 'repo_root', 'blob_hash',
-                                    'old_blob_hash', 'content_hash', 'url_uuid')):
-                                soma_items.append((chunk_id, enrichment))
-                        except Exception as e:
-                            print(f"[worker] SOMA enrichment error: {e}", file=sys.stderr)
+                    # Identity. A file tool is fingerprinted when its result
+                    # arrives: read as soon as the call is written, the file is
+                    # not changed yet.
+                    _ident = (call_id, tool_name, target_file, cwd, tool_input.get('url'), line_num, uuid or '')
+                    if tool_name in _FILE_TOOLS:
+                        awaiting_result[tool_use_id] = _ident
+                    else:
+                        _identify(*_ident)
 
                     # Soft detect for Bash commands
                     if tool_name == 'Bash':
                         cmd = tool_input.get('command', '')
                         if cmd:
                             for op in detect_file_ops(cmd, cwd):
-                                soft_ops_items.append((chunk_id, op))
+                                soft_ops_items.append((call_id, op))
 
                     # Collect file body for Write tool sub-chunking
                     if tool_name == 'Write':
                         fb_content = tool_input.get('content', '')
                         if fb_content and target_file:
-                            fb_items.append((chunk_id, target_file, fb_content, ts_int))
+                            fb_items.append((call_id, target_file, fb_content, ts_int))
 
                 elif item_type == 'tool_result':
                     tool_use_id = item.get('tool_use_id', '')
@@ -1436,27 +1828,33 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     if _excluded_tool(tool_name):
                         continue
                     raw = _normalize_tool_result(item.get('content'))
+                    if tool_use_id in awaiting_result:
+                        _ident = awaiting_result.pop(tool_use_id)
+                        # Trailing lines are read again until a message follows
+                        # them; the file may have changed again by then.
+                        if not (line_num <= _seen_line):
+                            _identify(*_ident)
                     if item.get('is_error'):
                         error_tool_uses.add(tool_use_id)
                     if entry.get('toolUseResult') is not None:
                         status_items.append((
                             tool_use_id, tool_name,
                             json.dumps(entry['toolUseResult'], ensure_ascii=False)))
-                    if raw is not None:
-                        # Anchor to the originating tool_use's chunk, not this
-                        # reply line's own chunk_id. A 'user' line whose
-                        # content is ONLY tool_result items (no text) never
-                        # gets a _raw_chunks row — see the "Tool-only chunks"
-                        # filter below, which only synthesizes a chunk for
-                        # assistant lines carrying tool_use. Storing under
-                        # chunk_id here queued content/edges for a chunk that
-                        # would never materialize (proven orphan mechanism).
-                        # The call's chunk already carries the input body
-                        # (ordinal 0, role='input'); the result becomes its
-                        # 'output' — same chunk, per _store_content_raw's
-                        # existing ordinal/role design.
-                        content_chunk_id = tool_use_to_chunk.get(tool_use_id, chunk_id)
-                        tool_content_items.append((content_chunk_id, raw, tool_name, ts_int))
+                    # Anchor to the originating tool_use's chunk, not this
+                    # reply line's own chunk_id. A 'user' line whose
+                    # content is ONLY tool_result items (no text) never
+                    # gets a _raw_chunks row — see the "Tool-only chunks"
+                    # filter below, which only synthesizes a chunk for
+                    # assistant lines carrying tool_use. Storing under
+                    # chunk_id here would queue content/edges for a chunk
+                    # that never materializes.
+                    # The call's chunk already carries the input body
+                    # (ordinal 0, role='input'); the result becomes its
+                    # 'output' — same chunk, per _store_content_raw's
+                    # existing ordinal/role design.
+                    content_chunk_id = tool_use_to_chunk.get(tool_use_id, chunk_id)
+                    tool_content_items.append((content_chunk_id, _result_as_sent(item.get('content')),
+                                               tool_name, ts_int, 'output'))
 
                     # File body sub-chunking for Read/Edit tool results
                     # Read returns full file content (cat -n format with line nums);
@@ -1466,11 +1864,7 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     if tool_name in ('Read', 'Edit') and raw:
                         result_chunk = tool_use_to_chunk.get(tool_use_id)
                         if result_chunk:
-                            target_file = None
-                            for ops_cid, ops_tn, ops_tf, *_ in tool_ops_items:
-                                if ops_cid == result_chunk and ops_tn == tool_name:
-                                    target_file = ops_tf
-                                    break
+                            target_file = tool_use_target.get(tool_use_id)
                             if target_file:
                                 # Strip cat -n line number prefixes from Read output
                                 # Format: "    1\tcontent" or "1\tcontent"
@@ -1492,155 +1886,44 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
 
         # Thinking-only lines: the thinking body is stored against this line's
         # chunk (tool_content_items above), so the chunk must exist. Without it
-        # the body pointed at a chunk id that was never written.
+        # the body points at a chunk id that is never written.
         if not text_content and not tool_ops_for_line:
             if not thinking_parts:
                 continue
             text_content = '\n'.join(thinking_parts)
             chunk_type = 'thinking'
             role = 'assistant'
-        elif not text_content and tool_ops_for_line:
-            content_parts = []
-            for tool_name, tool_input, target_file in tool_ops_for_line:
-                content_parts.append(tool_name)
-                if target_file:
-                    content_parts.append(target_file)
-                if tool_name == 'Bash':
-                    cmd = tool_input.get('command', '')
-                    if cmd:
-                        content_parts.append(cmd)
-                if tool_name in ('Grep', 'Glob'):
-                    pattern = tool_input.get('pattern', '')
-                    if pattern:
-                        content_parts.append(pattern)
-                if tool_name == 'WebFetch':
-                    url = tool_input.get('url', '')
-                    if url:
-                        content_parts.append(url)
-                if tool_name == 'WebSearch':
-                    query = tool_input.get('query', '')
-                    if query:
-                        content_parts.append(query)
-                if tool_name in _DELEGATING_TOOLS:
-                    prompt = tool_input.get('prompt', '')
-                    if prompt:
-                        content_parts.append(prompt)
-                # Every other string the call carried is searchable too (Edit
-                # new text, TodoWrite items, MCP and Skill arguments): the
-                # named fields above are not a list of what counts.
-                for extra in _input_strings(tool_input):
-                    if extra not in content_parts:
-                        content_parts.append(extra)
-            text_content = ' '.join(content_parts)
-            chunk_type = 'tool_call'
-            role = 'assistant'
         else:
             chunk_type = 'user_prompt' if entry_type == 'user' else 'assistant'
             role = 'user' if entry_type == 'user' else 'assistant'
 
-        new_chunks.append({
-            'id': chunk_id,
-            'doc_id': session_id,
-            'chunk_number': line_num,
-            'type': chunk_type,
-            'content': text_content,
-            'tool_name': None,
-            'target_file': None,
-            'success': None,
-            'timestamp': ts_int,
-            'role': role,
-            'cwd': cwd or None,
-            'git_branch': git_branch,
-            'parent_uuid': entry.get('parentUuid'),
-            'is_sidechain': 1 if entry.get('isSidechain') else 0,
-            'entry_uuid': uuid,
-        })
+        said = [(chunk_id, chunk_type, role, text_content)] if text_content else []
+        for new_id, kind, by, body in said + [(i, 'tool_call', 'assistant', t) for i, t in tool_ops_for_line]:
+            new_chunks.append({
+                'id': new_id,
+                'doc_id': session_id,
+                'chunk_number': line_num,
+                'type': kind,
+                'content': body,
+                'tool_name': None,
+                'target_file': None,
+                'success': None,
+                'timestamp': ts_int,
+                'role': by,
+                'cwd': cwd or None,
+                'git_branch': git_branch,
+                'parent_uuid': entry.get('parentUuid'),
+                'is_sidechain': 1 if entry.get('isSidechain') else 0,
+                'entry_uuid': uuid,
+            })
 
-    # --- Assign branch IDs (fork detection) ---
-    # Walk the parentUuid tree built from ALL entry types (not just chunks).
-    # Branch 0 = main trunk (first child at each fork point).
-    # Each additional child at a fork point gets a new branch ID.
-    fork_count = 0
-    if new_chunks:
-        # Build parent→children map from user/assistant entries only
-        ua_children_of = {}  # parent_uuid -> [entry_uuids]
-        ua_uuids = set()
-        for eu, pu in ua_parent_links:
-            ua_uuids.add(eu)
-            if pu:
-                ua_children_of.setdefault(pu, []).append(eu)
-
-        # Fork points: any parent with >1 user/assistant child
-        fork_points = {pu for pu, kids in ua_children_of.items() if len(kids) > 1}
-        fork_count = len(fork_points)
-
-        if fork_count > 0:
-            # Assign branch IDs via BFS through the user/assistant tree.
-            # Roots = ua entries whose parent is not another ua entry
-            # (parent may be system/progress/absent — all treated as root)
-            from collections import deque
-            branch_counter = 0
-            uuid_branch = {}  # entry_uuid -> branch_id
-
-            root_uuids = [eu for eu, pu in ua_parent_links
-                          if not pu or pu not in ua_uuids]
-            for ru in root_uuids:
-                if ru not in uuid_branch:
-                    uuid_branch[ru] = 0
-
-            queue = deque(root_uuids)
-            while queue:
-                current = queue.popleft()
-                if current not in ua_children_of:
-                    continue
-                kids = ua_children_of[current]
-                for j, kid in enumerate(kids):
-                    if kid in uuid_branch:
-                        continue
-                    if j == 0:
-                        uuid_branch[kid] = uuid_branch.get(current, 0)
-                    else:
-                        branch_counter += 1
-                        uuid_branch[kid] = branch_counter
-                    queue.append(kid)
-
-            # Entries whose parent is non-ua but shares that parent with
-            # another ua entry → they're fork siblings, not independent roots.
-            # Group roots by their parentUuid and assign branches.
-            roots_by_parent = {}
-            for eu, pu in ua_parent_links:
-                if pu and pu not in ua_uuids and pu in fork_points:
-                    roots_by_parent.setdefault(pu, []).append(eu)
-            for pu, siblings in roots_by_parent.items():
-                for j, sib in enumerate(siblings):
-                    if j == 0:
-                        uuid_branch[sib] = 0  # first stays trunk
-                    else:
-                        branch_counter += 1
-                        uuid_branch[sib] = branch_counter
-                    # Re-propagate from this node
-                    queue.append(sib)
-                    while queue:
-                        current = queue.popleft()
-                        if current not in ua_children_of:
-                            continue
-                        for k, kid in enumerate(ua_children_of[current]):
-                            if kid in uuid_branch:
-                                continue
-                            uuid_branch[kid] = uuid_branch[current]
-                            queue.append(kid)
-
-            # Apply branch IDs to chunks
-            for chunk in new_chunks:
-                eu = chunk.get('entry_uuid')
-                if eu and eu in uuid_branch:
-                    chunk['branch_id'] = uuid_branch[eu]
-
-            # Update source fork_count
-            cur.execute("""
-                UPDATE _raw_sources SET fork_count = ?
-                WHERE source_id = ?
-            """, (fork_count, session_id))
+    if progress is not None:
+        if new_chunks:
+            _last = max(c['chunk_number'] for c in new_chunks)
+            progress.update(resume=(_last, line_ends[_last]), cap=SYNC_SLICE_BYTES)
+        else:
+            # Nothing here to resume after: take more at once.
+            progress.update(resume=(last_num, start_byte), cap=_cap * 4)
 
     # --- Embed and insert chunks ---
     inserted = 0
@@ -1652,6 +1935,8 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     if insert_chunk_atom(conn, chunk):
                         update_source_stats(conn, chunk['doc_id'], chunk)
                         inserted += 1
+                except sqlite3.OperationalError:
+                    raise       # the database, not the line: undo and try the session again
                 except Exception as e:
                     print(f"[worker] Chunk insert error: {e}", file=sys.stderr)
         else:
@@ -1670,6 +1955,8 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                         store_windows(conn, chunk['id'], wins)
                         update_source_stats(conn, chunk['doc_id'], chunk)
                         inserted += 1
+                except sqlite3.OperationalError:
+                    raise       # the database, not the line: undo and try the session again
                 except Exception as e:
                     print(f"[worker] Chunk insert error: {e}", file=sys.stderr)
 
@@ -1681,6 +1968,8 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                 (chunk_id, tool_name, target_file, success, cwd, git_branch)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (chunk_id, tool_name, target_file, success, cwd, git_branch))
+        except sqlite3.OperationalError:
+            raise       # the database, not the line: undo and try the session again
         except Exception as e:
             print(f"[worker] Tool ops insert error: {e}", file=sys.stderr)
 
@@ -1700,6 +1989,8 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                     if enrichment.get(key) is not None:
                         chunk_dict[key] = enrichment[key]
                 soma_insert_edges(conn, chunk_dict)
+            except sqlite3.OperationalError:
+                raise       # the database, not the line: undo and try the session again
             except Exception as e:
                 print(f"[worker] SOMA insert error: {e}", file=sys.stderr)
 
@@ -1715,10 +2006,11 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
         except Exception as e:
             print(f"[worker] Delegation insert error: {e}", file=sys.stderr)
 
-    # --- Keep chunk rollup fresh for chunks whose SOMA/delegation edges were
-    # just written above (these chunk_ids are resolved late, via tool_use_id
-    # matching, so insert_chunk_atom ran before these edges existed). ---
-    _rollup_chunk_ids = {c for c, _ in soma_items} | {c for c, *_ in delegation_items}
+    # --- Keep chunk rollup fresh for chunks whose tool, SOMA or delegation
+    # edges were just written above (insert_chunk_atom ran before these edges
+    # existed). Nothing rebuilds the rollup later. ---
+    _rollup_chunk_ids = ({c for c, _ in soma_items} | {c for c, *_ in delegation_items}
+                         | {c for c, *_ in tool_ops_items})
     for chunk_id in _rollup_chunk_ids:
         try:
             _upsert_chunk_rollup(conn, chunk_id)
@@ -1737,9 +2029,11 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
             print(f"[worker] Soft ops insert error: {e}", file=sys.stderr)
 
     # --- Store tool content (tool_use inputs, tool_results, thinking) ---
-    for chunk_id, raw, tool_name, ts in tool_content_items:
+    for chunk_id, raw, tool_name, ts, *role in tool_content_items:
         try:
-            _store_content_raw(conn, chunk_id, raw, tool_name, ts)
+            _store_content_raw(conn, chunk_id, raw, tool_name, ts, *role)
+        except sqlite3.OperationalError:
+            raise       # the database, not the line: undo and try the session again
         except Exception as e:
             print(f"[worker] Tool content store error: {e}", file=sys.stderr)
 
@@ -1765,15 +2059,17 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     # skip storing rather than anchor to a chunk_id that will never exist.
     if snapshot_content_items:
         _uuid_to_chunk = {c['entry_uuid']: c['id'] for c in new_chunks if c.get('entry_uuid')}
+        # A message stored in an earlier sync is found among this session's own,
+        # read once: _types_message has no index on entry_uuid, and one look
+        # through the whole table for each backed-up file holds the lock for minutes.
+        if any(i[0] not in _uuid_to_chunk for i in snapshot_content_items):
+            _uuid_to_chunk = {**dict(cur.execute(
+                "SELECT tm.entry_uuid, tm.chunk_id FROM _edges_source es "
+                "JOIN _types_message tm ON tm.chunk_id = es.chunk_id "
+                "WHERE es.source_id = ? AND tm.entry_uuid IS NOT NULL", (session_id,))), **_uuid_to_chunk}
         for msg_id, raw, tool_name, ts in snapshot_content_items:
             try:
                 target_chunk_id = _uuid_to_chunk.get(msg_id)
-                if not target_chunk_id:
-                    row = cur.execute(
-                        "SELECT chunk_id FROM _types_message WHERE entry_uuid = ? LIMIT 1",
-                        (msg_id,)
-                    ).fetchone()
-                    target_chunk_id = row[0] if row else None
                 if not target_chunk_id:
                     continue
                 _store_content_raw(conn, target_chunk_id, raw, tool_name, ts)
@@ -1791,9 +2087,7 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
                 PRIMARY KEY (chunk_id, file_path, backup_file_name)
             )""")
         for msg_id, fpath, bname, chash in backup_edge_items:
-            _cid = _uuid_to_chunk.get(msg_id) or (cur.execute(
-                "SELECT chunk_id FROM _types_message WHERE entry_uuid = ? LIMIT 1",
-                (msg_id,)).fetchone() or [None])[0]
+            _cid = _uuid_to_chunk.get(msg_id)
             if _cid:
                 conn.execute(
                     "INSERT OR IGNORE INTO _edges_file_backup VALUES (?,?,?,?)",
@@ -1803,40 +2097,44 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     for parent_id, tfile, fb_content, ts in fb_items:
         try:
             _ingest_file_body(conn, parent_id, tfile, fb_content, session_id, ts)
+        except sqlite3.OperationalError:
+            raise       # the database, not the line: undo and try the session again
         except Exception as e:
             print(f"[worker] File body ingest error: {e}", file=sys.stderr)
 
-    # Every parsed line that produced no chunk (tool-result carriers, progress,
-    # system, attachment, queue and other entries) is kept as the source wrote
-    # it, with its uuid and parent, so counts reconcile to the file and lineage
-    # walks do not stop at an entry that was never stored.
-    _chunk_lines = {c['chunk_number'] for c in new_chunks}
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS _raw_entries (
-            source_id TEXT NOT NULL,
-            line_number INTEGER NOT NULL,
-            entry_type TEXT,
-            entry_uuid TEXT,
-            parent_uuid TEXT,
-            timestamp INTEGER,
-            content TEXT NOT NULL,
-            PRIMARY KEY (source_id, line_number)
-        )""")
+    # Every line is kept as the source wrote it, with its uuid and parent, the
+    # lines that became chunks included: a chunk is our reading of a line, and
+    # drops what Claude Code recorded beside the text (origin, model, usage,
+    # the tool_use id).
+    ensure_raw_entries(conn)
     for _ln, _et, _eu2, _pu2, _ts2, _text in native_records:
-        if _ln in _chunk_lines:
-            continue
         try:
             conn.execute(
-                "INSERT OR IGNORE INTO _raw_entries VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO _raw_entries VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(source_id, line_number) DO UPDATE SET "
+                "entry_type=excluded.entry_type, entry_uuid=excluded.entry_uuid, "
+                "parent_uuid=excluded.parent_uuid, timestamp=excluded.timestamp, "
+                "content=excluded.content "
+                # A line once kept cut short, now whole. Nothing else is rewritten.
+                "WHERE _raw_entries.entry_type = '_unparsed'",
                 (session_id, _ln, _et, _eu2, _pu2, _ts2, _text))
+        except sqlite3.OperationalError:
+            raise       # the database, not the line: undo and try the session again
         except Exception as e:
             print(f"[worker] Native entry store error: {e}", file=sys.stderr)
             record_ingest_debt(conn, session_id, 'claude_code.raw_entry', _ln, e)
+    from flex.modules.claude_code.manage.repeats import mark as mark_repeats
+    mark_repeats(conn, session_id, [(_ln, _et, _text) for _ln, _et, _eu2, _pu2, _ts2, _text in native_records])
+    from flex.modules.claude_code.manage.speaker import mark as mark_speaker
+    mark_speaker(conn, session_id, [r[0] for r in native_records if r[1] in ('user', 'attachment')])
+
+    if new_chunks:
+        number_branches(conn, session_id, since=last_num + 1)
 
     # Projection maintenance happens after tool/content/SOMA writes so the row
     # is a committed observation, not an early guess from the message chunk.
     from flex.modules.claude_code.manage.observations import upsert_observation
-    for chunk_id in {c['id'] for c in new_chunks}:
+    for chunk_id in {c['id'] for c in new_chunks} | {c for c, _ in soma_items}:
         try:
             upsert_observation(conn, chunk_id)
         except Exception as e:
@@ -1870,26 +2168,111 @@ def sync_session_messages(session_id: str, conn: sqlite3.Connection,
     return inserted
 
 
+def _ensure_session_file_state(conn: sqlite3.Connection) -> None:
+    """The size of each session file when it was last synced, kept in the cell.
+
+    Every route that syncs a session (the periodic reconcile, path events, the
+    daemon loop) runs in a process whose in-memory size cache may be empty, as
+    the lifecycle worker's child processes always are. Without a stored size,
+    each of them re-read every session file.
+    """
+    ensure_ingest_debt(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS _session_file_state ("
+        "session_id TEXT PRIMARY KEY, path TEXT, size INTEGER NOT NULL, synced_at INTEGER, "
+        "resume_line INTEGER, resume_byte INTEGER)"
+    )
+    if "resume_byte" not in {r[1] for r in conn.execute("PRAGMA table_info(_session_file_state)")}:
+        conn.execute("ALTER TABLE _session_file_state ADD COLUMN resume_line INTEGER")
+        conn.execute("ALTER TABLE _session_file_state ADD COLUMN resume_byte INTEGER")
+
+
+def _starts_with(longer, shorter) -> bool:
+    """Whether one file begins with everything another holds."""
+    try:
+        with open(shorter, 'rb') as a, open(longer, 'rb') as b:
+            while piece := a.read(1 << 20):
+                if b.read(len(piece)) != piece:
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def _same_session_file(known: str | None, jsonl) -> bool:
+    """Whether this file may be read as the session already known from another path.
+
+    A session id can name two files, most often a copy in another project
+    folder. Lines are known by number, so only one is read. The other takes over
+    when the first is gone, or when it starts with all the first one holds.
+    """
+    if not known or known == str(jsonl) or not Path(known).exists():
+        return True
+    return _starts_with(jsonl, known)
+
+
+def _note_unread(conn, session_id: str, stage: str, jsonl, reason: str) -> None:
+    """Record once that a session's file is not read, for the coverage check to tell."""
+    if not conn.execute("SELECT 1 FROM _ingest_debt WHERE source_id = ? AND stage = ? AND ref = ?",
+                        (session_id, stage, str(jsonl))).fetchone():
+        record_ingest_debt_reason(conn, session_id, stage, str(jsonl), reason)
+        print(f"[worker] {session_id}: {reason}", file=sys.stderr)
+
+
+def _session_file_shrank(conn, session_id: str, jsonl, last_size: int, size: int) -> bool:
+    """Whether a session's file was cut short since it was last read.
+
+    Claude Code can replace a session file with a shorter one.
+    Lines are known here by their number, so reading on would skip or mix them.
+    What is stored stays, the fact is recorded once in _ingest_debt, and the
+    session is read no further until that row is removed.
+    """
+    stage = 'claude_code.session_file_shrank'
+    if size < last_size:
+        _note_unread(conn, session_id, stage, jsonl,
+                     f"file was {last_size} bytes when last read and is now {size}")
+        return True
+    return conn.execute("SELECT 1 FROM _ingest_debt WHERE source_id = ? AND stage = ?",
+                        (session_id, stage)).fetchone() is not None
+
+
+class LetOthersIn:
+    """Leaves the write lock free for a moment, now and then, in a long load.
+
+    A waiting writer looks again after at most 0.1 s, so a shorter gap can be
+    missed for ever: a new message would wait for the whole load.
+    """
+    WORK_S, GAP_S = 0.5, 0.12
+
+    def __init__(self):
+        self.since = time.monotonic()
+
+    def __call__(self):
+        if time.monotonic() - self.since > self.WORK_S:
+            time.sleep(self.GAP_S)
+            self.since = time.monotonic()
+
+
 def _sync_one_jsonl(
     conn: sqlite3.Connection,
     jsonl: Path,
     size_cache: dict,
     error_cache: dict,
     now: float,
+    let_in=lambda: None,
 ) -> tuple[int, int, int, float | None]:
-    """Shared per-path sync primitive.
+    """Shared per-path sync primitive. ``let_in`` is called after each commit.
 
     Both the full-tree reconciliation scan (scan_sessions) and the
     path-targeted event sync (sync_session_paths) call this — identical
-    size-cache and error-backoff semantics on both routes, per the
-    technical contract. Symlinks are rejected here so neither route can be
-    tricked into following one.
+    size-cache and error-backoff semantics on both routes. Symlinks are
+    rejected here so neither route can be tricked into following one.
 
     Returns (synced_delta, chunks, failed_delta, retry_after). The final value
     is non-None only when an earlier failure is still in backoff; it is debt,
     but not a new attempt failure.
     """
-    if jsonl.is_symlink():
+    if jsonl.is_symlink() or not is_session_file(jsonl):
         return (0, 0, 0, None)
     try:
         current_size = jsonl.stat().st_size
@@ -1897,10 +2280,8 @@ def _sync_one_jsonl(
         return (0, 0, 0, None)
 
     session_id = jsonl.stem
-    last_size = size_cache.get(session_id, -1)
     error_state = error_cache.get(session_id)
-
-    if current_size == last_size:
+    if size_cache.get(session_id) == current_size:
         return (0, 0, 0, None)  # unchanged — skip
     if (
         error_state
@@ -1912,15 +2293,67 @@ def _sync_one_jsonl(
         # new attempt failed on every daemon heartbeat.
         return (0, 0, 0, error_state["retry_after"])
 
+    def stored():
+        return conn.execute("SELECT size, path FROM _session_file_state WHERE session_id = ?",
+                            (session_id,)).fetchone()
+
+    row = stored()
+    if row and row[0] == current_size:
+        size_cache[session_id] = current_size
+        return (0, 0, 0, None)
+
     # New or grown file — sync it. Parse only: the chunks land with embedding=NULL
     # and the tick's bounded sweep embeds them. Capture must never block the loop.
     try:
-        count = sync_session_messages(session_id, conn, skip_embed=not CAPTURE_INLINE_EMBED)
+        count, progress = 0, {}
+        while True:
+            # Decide under the write lock: another process may have read further
+            # since the look above, which would make this size an old one.
+            conn.execute("BEGIN IMMEDIATE")
+            row = stored()
+            current_size = jsonl.stat().st_size
+            if row and not _same_session_file(row[1], jsonl):
+                if not _starts_with(row[1], jsonl):
+                    _note_unread(conn, session_id, 'claude_code.session_copy_differs', jsonl,
+                                 f"this file and {row[1]} each hold lines the other lacks; the other is read, "
+                                 "this one is kept whole in _raw_session_files")
+                    ensure_session_files(conn)
+                    known = conn.execute("SELECT size, mtime_ns FROM _raw_session_files WHERE path = ?",
+                                         (str(jsonl),)).fetchone()
+                    store_file(conn, jsonl, session_id, known)
+                conn.commit()
+                return (0, 0, 0, None)
+            if _session_file_shrank(conn, session_id, jsonl, row[0] if row else 0, current_size):
+                conn.commit()
+                return (0, 0, 0, None)
+            count += sync_session_messages(
+                session_id, conn, skip_embed=not CAPTURE_INLINE_EMBED, path=jsonl, progress=progress)
+            more = progress.get('more')
+            line, byte = progress.get('resume') or (None, None)
+            # An unfinished last line is not counted, so the file is looked at again.
+            size = byte if more else current_size - progress.get('held', 0)
+            conn.execute(
+                "INSERT INTO _session_file_state (session_id, path, size, synced_at, resume_line, resume_byte) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET path=excluded.path, "
+                "size=excluded.size, synced_at=excluded.synced_at, "
+                "resume_line=excluded.resume_line, resume_byte=excluded.resume_byte",
+                (session_id, str(jsonl), size, int(time.time()), line, byte),
+            )
+            if not more:
+                break
+            conn.commit()       # a slice: what is stored is whole up to its resume point
+            let_in()
         _update_warmup(conn, session_id)
-        size_cache[session_id] = current_size
+        conn.commit()       # one session, one transaction: no lock is held between files
+        let_in()
+        size_cache[session_id] = size
         error_cache.pop(session_id, None)
         return (1 if count > 0 else 0, count, 0, None)
     except Exception as e:
+        # Half a session must not be kept: the resume point would pass its lost half.
+        if conn.in_transaction:
+            conn.rollback()
+        size_cache.pop(session_id, None)
         failures = int(error_state.get("failures", 0)) + 1 if error_state else 1
         delay = min(300, 5 * (2 ** min(failures - 1, 6)))
         error_cache[session_id] = {
@@ -1936,11 +2369,27 @@ def _sync_one_jsonl(
         return (0, 0, 1, None)
 
 
-def scan_sessions(conn: sqlite3.Connection, size_cache: dict, error_cache: dict | None = None) -> dict:
-    """Scan all JSONLs by file size, sync only those that grew.
+def _session_files() -> list[Path]:
+    """Every .jsonl of every home, the last changed first."""
+    found = []
+    for path in chain.from_iterable(root.rglob("*.jsonl") for root in _project_roots()):
+        try:
+            found.append((path.stat().st_mtime, path))
+        except OSError:
+            continue        # gone, or a link to nothing
+    found.sort(key=lambda f: f[0], reverse=True)
+    return [path for _, path in found]
 
-    Replaces the old queue-drain and startup-backfill paths. Pure stat()-based
-    polling — the Filebeat pattern. Also serves as the periodic reconciliation
+
+def scan_sessions(conn: sqlite3.Connection, size_cache: dict, error_cache: dict | None = None,
+                  deadline: float | None = None) -> dict:
+    """Scan all JSONLs by file size, sync only those that grew, newest first.
+
+    A long history is more than one job can load. Past ``deadline`` (time.time())
+    it stops after the file it is on and says so with 'deadline_hit'; what is
+    stored stays, and the next pass goes on with the newest file still owed.
+
+    Pure stat()-based polling. Also serves as the periodic reconciliation
     pass when filesystem events are enabled: same full-tree scan, just run on
     a slower cadence instead of every tick.
 
@@ -1961,10 +2410,13 @@ def scan_sessions(conn: sqlite3.Connection, size_cache: dict, error_cache: dict 
     next_retry_after = float('inf')
     error_cache = error_cache if error_cache is not None else {}
     now = time.monotonic()
+    _ensure_session_file_state(conn)
+    last_commit = time.time()
+    let_in, late = LetOthersIn(), False
 
-    for jsonl in CLAUDE_PROJECTS.rglob("*.jsonl"):
+    for jsonl in _session_files():
         s, c, f, retry_after = _sync_one_jsonl(
-            conn, jsonl, size_cache, error_cache, now,
+            conn, jsonl, size_cache, error_cache, now, let_in,
         )
         synced += s
         chunks += c
@@ -1974,20 +2426,29 @@ def scan_sessions(conn: sqlite3.Connection, size_cache: dict, error_cache: dict 
             next_retry_after = min(next_retry_after, retry_after)
         if s:
             # Chunked commit. On a cold start the size_cache is empty, so
-            # the first tick syncs the entire backlog (e.g. 6 days down =
-            # ~1400 grown files) in ONE transaction that only committed at
-            # end-of-scan — all-or-nothing, invisible until done, unbounded
-            # WAL, and any kill mid-scan loses everything and restarts from
-            # scratch. Commit every 50 synced sessions so catch-up is
-            # incremental, crash-safe, and observable. Steady-state ticks
-            # sync 1-2 files and hit the end-of-loop commit as before.
+            # the first tick syncs the entire backlog. In one transaction
+            # that would be invisible until done, grow the WAL without
+            # bound, and lose everything on a kill. Commit every 50 synced
+            # sessions so catch-up is incremental, crash-safe, and
+            # observable. Steady-state ticks sync 1-2 files and hit the
+            # end-of-loop commit.
             if synced % 50 == 0:
                 conn.commit()
+                last_commit = time.time()
+        # Stored sizes are committed every few seconds too, so a pass that is
+        # stopped part way keeps what it confirmed and the next one goes on.
+        if time.time() - last_commit > 5:
+            conn.commit()
+            last_commit = time.time()
+        if s and deadline is not None and time.time() >= deadline:
+            late = True
+            break
 
-    if chunks > 0:
-        conn.commit()
+    conn.commit()
 
     result = {'synced': synced, 'chunks': chunks, 'failed': failed}
+    if late:
+        result['deadline_hit'] = 1
     if backoff_pending:
         result.update(
             backoff_pending=backoff_pending,
@@ -2031,6 +2492,8 @@ def sync_session_paths(
         claude_root = CLAUDE_PROJECTS.resolve()
     except OSError:
         return {'synced': 0, 'chunks': 0, 'failed': 0}
+    _ensure_session_file_state(conn)
+    ensure_session_files(conn)
 
     for raw_path in paths:
         jsonl = Path(raw_path)
@@ -2052,6 +2515,14 @@ def sync_session_paths(
         s, c, f, retry_after = _sync_one_jsonl(
             conn, resolved, size_cache, error_cache, now,
         )
+        if is_session_file(resolved):
+            try:
+                store_beside(conn, resolved)
+            except Exception as e:
+                # The lines above are stored already; the periodic pass takes these.
+                conn.rollback()
+                print(f"[worker] files beside {resolved.stem[:12]}: {e}", file=sys.stderr)
+            conn.commit()
         synced += s
         chunks += c
         failed += f
@@ -2065,8 +2536,7 @@ def sync_session_paths(
             if synced % 50 == 0:
                 conn.commit()
 
-    if chunks > 0:
-        conn.commit()
+    conn.commit()
 
     result = {'synced': synced, 'chunks': chunks, 'failed': failed}
     if backoff_pending:
@@ -2077,21 +2547,8 @@ def sync_session_paths(
     return result
 
 
-# Compatibility wrapper for background-indexer callers.
-def scan_primary_cell(conn: sqlite3.Connection) -> dict:
-    """Preserve the historical return shape over stat-based scanning."""
-    stats = scan_sessions(conn, _global_size_cache, _global_error_cache)
-    return {'processed': stats['synced'], 'embedded': stats['chunks']}
-
-
-# Backward-compatible alias for older callers.
-def process_queue(conn: sqlite3.Connection) -> dict:
-    return scan_primary_cell(conn)
-
-
 # Global size cache for background-indexer callers.
 _global_size_cache: dict = {}
-_global_error_cache: dict = {}
 
 
 _DEFAULT_CC_DESCRIPTION = (
@@ -2129,6 +2586,17 @@ def bootstrap_claude_code_cell(
     _ensure_content_tables(conn)
     if soma_ensure_tables:
         soma_ensure_tables(conn)
+    # Whole before it is registered: a worker that is already running loads into
+    # it within seconds, and fails on a table that setup would add later.
+    from flex.modules.claude_code import ENRICHMENT_STUBS
+    for ddl in ENRICHMENT_STUBS:
+        conn.execute(ddl)
+    if cell_type in ('claude-code', 'claude_code'):
+        ensure_raw_entries(conn)
+    from flex.modules.claude_code.source_visibility import ensure_hidden_rows, ensure_source_visibility_schema
+    ensure_source_visibility_schema(conn)
+    conn.commit()
+    ensure_hidden_rows(conn)
 
     conn.execute("INSERT OR IGNORE INTO _meta VALUES ('description', ?)", (desc,))
     conn.execute("INSERT OR IGNORE INTO _meta VALUES ('cell_type', ?)", (cell_type,))
@@ -2139,10 +2607,50 @@ def bootstrap_claude_code_cell(
     return db_path
 
 
+def _count(tally: dict | None, texts) -> None:
+    if tally is not None:
+        tally['texts'] = tally.get('texts', 0) + len(texts)
+        tally['chars'] = tally.get('chars', 0) + sum(map(len, texts))
+
+
+def _embed_long_texts(conn, deadline: float, group: str = "1", params: tuple = (), tally: dict | None = None) -> int:
+    """Go on with the long texts of one group until the deadline; how many were finished.
+
+    One already begun comes first, then the shortest, so that most are done soon.
+    """
+    from flex.compile.windows import PROGRESS_TABLE, embed_long_text
+    from flex.limits import cell_window_tokens
+    from flex.semantic_client import encode_window_range
+    waiting = "SELECT id FROM _raw_chunks WHERE embedding IS NULL AND content IS NOT NULL"
+    begun = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (PROGRESS_TABLE,)).fetchone()
+    if begun:       # the nightly fill may have finished one
+        conn.execute(f"DELETE FROM {PROGRESS_TABLE} WHERE chunk_id NOT IN ({waiting})")
+        conn.commit()
+    tag, window, done = _peek_vector_contract(conn), cell_window_tokens(conn), 0
+
+    def encode_range(text, start, count):
+        return encode_window_range(text, start, count, model=tag, dim=768, window_tokens=window)
+
+    while time.time() < deadline:
+        first = f"id IN (SELECT chunk_id FROM {PROGRESS_TABLE}) DESC, " if begun else ""
+        row = conn.execute(
+            "SELECT id, content FROM _raw_chunks WHERE embedding IS NULL AND content IS NOT NULL "
+            f"AND length(content) > {LONG_TEXT_CHARS} AND {group} "
+            f"ORDER BY {first}length(content), id LIMIT 1", params).fetchone()
+        if row is None:
+            break
+        if embed_long_text(conn, row[0], row[1], encode_range, LONG_TEXT_WINDOWS):
+            done += 1
+            _count(tally, [row[1]])
+        begun = True
+    return done
+
+
 def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
                         progress_cb=None, embedder=None,
                         max_chunks: int | None = None,
-                        deadline: float | None = None) -> int:
+                        deadline: float | None = None,
+                        tally: dict | None = None) -> int:
     """Phase 2 of decoupled backfill: batch embed NULL-embedding chunks.
 
     SELECT content WHERE embedding IS NULL → encode(batch) → UPDATE.
@@ -2161,24 +2669,31 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
                     backlog IS the job.
         deadline: Optional time.time()-style wall-clock deadline. None means
                   no time limit.
+        tally: Optional dict; 'texts' and 'chars' embedded are added to it.
+
+    They are taken in the order of flex.compile.embed.embedding_order: what was
+    written since the database was made, then history, the newest month first.
 
     ANY CALLER ON THE DAEMON TICK MUST PASS `deadline`. The tick is a single
     serial loop: an unbounded call here does not slow one phase, it stops every
     phase behind it, and the process looks alive and silent while it happens.
 
-    This docstring used to name the "enrichment sweep" among the callers that
-    deliberately kept full-drain behavior for compatibility. That caller runs
-    INSIDE the tick. On 2026-07-16 it took the whole ~20k NULL backlog in one
-    pass at ~12 chunks/s: ~28 minutes of frozen tick at 8.3GB RSS, printing
-    nothing, and it took a py-spy dump to find. The compatibility default did
-    not preserve behavior; it preserved a bug, and named it a feature.
-
-    `max_chunks` is NOT a substitute: a count is not a clock. Per-chunk cost
-    varies with sequence length, and 128 chunks measured 54s in the codex scan.
-    The deadline is also only tested BETWEEN batches, so batch_size is the
-    granularity of the bound — pass 64, not the 500 default, on the tick.
+    `max_chunks` is NOT a substitute: a count is not a clock, because per-chunk
+    cost varies with sequence length. The deadline is also only tested BETWEEN
+    batches, so batch_size is the granularity of the bound — pass 64, not the
+    500 default, on the tick.
     """
     _enc = embedder.encode if embedder is not None else None
+    from flex.semantic_client import service_only_enabled
+    long_apart = (deadline is not None and _enc is None and service_only_enabled()
+                  and str(_peek_vector_contract(conn) or "").startswith("nomic"))
+    from flex.compile.windows import in_parts, join_parts, parts_of
+    parted = in_parts(conn)
+    long_apart = long_apart and not parted      # such texts are notes, none of them huge
+    short_only = f"AND length(content) <= {LONG_TEXT_CHARS} " if long_apart else ""
+    from flex.compile.embed import embedding_order
+    groups = embedding_order(conn)
+    group = next(groups, None)
     # Use embedder's preferred batch size if it exposes one (e.g. NomicEmbedder=64)
     if embedder is not None and hasattr(embedder, '_batch_size'):
         batch_size = embedder._batch_size
@@ -2197,12 +2712,11 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
         # whole backlog in this call.
         if max_chunks is not None:
             total = min(total, max_chunks)
-    batches = 0
 
     if progress_cb:
         progress_cb(0, total)
 
-    while True:
+    while group is not None:
         if max_chunks is not None and done >= max_chunks:
             break
         if deadline is not None and time.time() >= deadline:
@@ -2218,24 +2732,18 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
         #
         # The deadline is only tested here, between batches — so batch_size is the
         # granularity of the bound, and a batch that overruns cannot be stopped.
-        # Per-chunk cost varies with sequence length (the wall is sequence length,
-        # not matmul), and it varies a lot: ~12 chunks/s on claude_code sessions,
-        # ~2.4/s on codex rollouts. At 2.4/s a 64-chunk batch runs 26s, so a 10s
-        # budget was checked once every 26s and overshot by 2x every time
-        # (embed_sweep_s=22.1s against 10s; codex=20.7s against its share).
-        #
-        # Measure the rate and take only what fits. A bound whose granularity is
-        # a guess about throughput is a guess about the bound.
+        # Per-chunk cost varies a lot with sequence length, so a fixed batch can
+        # run far past the budget. Measure the rate and take only what fits.
         if deadline is not None:
             _left = deadline - time.time()
             if _left <= 0:
                 break
             if _rate is None:
                 # No estimate yet, and the first batch cannot be sized by a rate it
-                # has not measured. A full batch here overruns the whole budget
-                # before learning anything (64 codex chunks = 26s against a 10s
-                # budget). Probe small, then adapt: the seeding batch is the one
-                # cost this bound cannot avoid, so make it the cheapest one.
+                # has not measured. A full batch here can overrun the whole budget
+                # before learning anything. Probe small, then adapt: the seeding
+                # batch is the one cost this bound cannot avoid, so make it the
+                # cheapest one.
                 limit = min(limit, _EMBED_PROBE_BATCH)
             else:
                 _fits = int(_rate * _left)
@@ -2243,35 +2751,33 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
                     break      # not even one chunk fits: yield, resume next tick
                 limit = min(limit, _fits)
 
-        # Newest first on even batches, oldest first on odd ones, so a long
-        # backlog is reached from both ends within one budget. A chunk id is "{source_id}:{position}:{sha256[:12]}", so
-        # ORDER BY id is a content hash — effectively random with respect to time,
-        # which left a ten-minute-old session queued behind days of stale backlog.
-        # Recency is what an agent actually searches; drain the useful end first and
-        # let the tail trickle. (Dimension is not a lever here: Nomic is Matryoshka,
-        # truncating after the full 768d forward pass, so a narrower vector costs the
-        # same to produce. Priority is the only axis that buys anything.)
         # The WHERE must match idx_raw_chunks_null_embedding exactly (see
         # lifecycle_jobs._semantic) for the planner to use the partial index.
-        order = "DESC" if batches % 2 == 0 else "ASC"
         rows = conn.execute(f"""
             SELECT id, content FROM _raw_chunks
-            WHERE embedding IS NULL AND content IS NOT NULL
-            ORDER BY timestamp {order}
+            WHERE embedding IS NULL AND content IS NOT NULL {short_only}
+              AND {group[0]}
+            ORDER BY timestamp DESC
             LIMIT ?
-        """, (limit,)).fetchall()
-        batches += 1
+        """, (*group[1], limit)).fetchall()
 
         if not rows:
-            break
+            # The short texts of this group are done: its long ones, then the next.
+            if long_apart:
+                done += _embed_long_texts(conn, deadline, *group, tally=tally)
+            group = next(groups, None)
+            continue
 
-        texts = [r[1] for r in rows]
+        cut = [parts_of(r[1]) if parted else [r[1]] for r in rows]
+        texts = [part for parts in cut for part in parts]
         _batch_t0 = time.time()
         if _enc is not None:
             from flex.compile.windows import embed_with_windows
             embeddings, _windows = embed_with_windows(_enc, texts)
         else:
             embeddings, _windows = _encode_for_cell(conn, texts, return_windows=True)
+        if parted:
+            embeddings, _windows = join_parts(cut, embeddings, _windows)
         _batch_s = time.time() - _batch_t0
 
         if _enc is None:
@@ -2291,6 +2797,7 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
             if _upd:
                 store_windows(conn, r[0], wins)
                 _written += _upd
+                _count(tally, [r[1]])
         from flex.retrieve.vector_generation import bump_vector_generation
         bump_vector_generation(conn, "_raw_chunks")
         conn.commit()
@@ -2298,8 +2805,7 @@ def _batch_embed_chunks(conn, batch_size: int = 500, quiet: bool = False,
 
         # Track throughput so the NEXT batch can be sized to the time left. EMA,
         # not last-batch: one atypically long chunk should bias the estimate, not
-        # define it. Seeded from the first real batch — there is no useful prior
-        # (12/s on sessions vs 2.4/s on codex rollouts is a 5x spread).
+        # define it. Seeded from the first real batch — there is no useful prior.
         if _batch_s > 0:
             _observed = len(rows) / _batch_s
             _rate = _observed if _rate is None else (0.7 * _rate + 0.3 * _observed)
@@ -2332,7 +2838,7 @@ def initial_backfill(conn, progress_cb=None, phase2_cb=None,
 
     Decoupled two-phase approach:
       Phase 1 — parse all sessions, insert chunks with embedding=NULL (I/O bound)
-      Phase 2 — batch embed all NULL chunks in one pass (CPU bound, 258 chunks/s)
+      Phase 2 — batch embed all NULL chunks in one pass (CPU bound)
 
     Args:
         conn: Open SQLite connection to the cell.
@@ -2400,1093 +2906,73 @@ def initial_backfill(conn, progress_cb=None, phase2_cb=None,
             'embed_ok': embed_ok}
 
 
-def _cc_graph_stale(conn, threshold=50):
-    """True if enough new sessions synced since last graph build."""
-    try:
-        last_graph = conn.execute("""
-            SELECT MAX(timestamp) FROM _ops
-            WHERE operation = 'build_similarity_graph'
-        """).fetchone()[0]
-    except sqlite3.OperationalError:
-        return False  # no _ops table yet
+def ensure_raw_entries(conn: sqlite3.Connection) -> None:
+    """Create the table that keeps every line of a Claude Code session file."""
+    new = conn.execute("SELECT 1 FROM sqlite_master WHERE name = '_raw_entries'").fetchone() is None
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _raw_entries (
+            source_id TEXT NOT NULL,
+            line_number INTEGER NOT NULL,
+            entry_type TEXT,
+            entry_uuid TEXT,
+            parent_uuid TEXT,
+            timestamp INTEGER,
+            content TEXT NOT NULL,
+            PRIMARY KEY (source_id, line_number)
+        )""")
+    from flex.modules.claude_code.manage.repeats import ensure as ensure_repeats
+    ensure_repeats(conn)
+    ensure_session_files(conn)
+    # Only with a new table: on a full one the build holds the write lock for
+    # minutes, and is run by hand (manage/index_raw_entries.py).
+    if new:
+        from flex.modules.claude_code.manage.index_raw_entries import INDEX_SQL
+        conn.execute(INDEX_SQL)
 
-    if last_graph is None:
-        return True  # never built
 
-    try:
-        new_sessions = conn.execute("""
-            SELECT COUNT(DISTINCT source_id) FROM _raw_sources
-            WHERE end_time > ?
-        """, (last_graph,)).fetchone()[0]
-    except sqlite3.OperationalError:
+def scan_beside_sessions(conn: sqlite3.Connection, deadline: float | None = None) -> dict:
+    """What Claude Code wrote beside its session files, in every home it uses."""
+    return scan_session_files(conn, [CLAUDE_PROJECTS.parent, *other_claude_homes()], deadline)
+
+
+def install_native_views(conn: sqlite3.Connection, force: bool = False) -> bool:
+    """Install the views over Claude Code's own records when a file of theirs
+    is newer than their last install. Logged under its own operation name, so
+    the install_views cutoff above is not moved. Returns whether it installed."""
+    if not _NATIVE_VIEW_DIR.exists():
         return False
-
-    return new_sessions >= threshold
-
-
-def _check_and_sync_views(conn: sqlite3.Connection) -> None:
-    """Auto-install curated views if any .sql file is newer than last install."""
-    view_dir = _USER_VIEW_DIR if _USER_VIEW_DIR.exists() else (
-        _STOCK_VIEW_DIR if _STOCK_VIEW_DIR.exists() else None
-    )
-    if not view_dir:
-        return
+    # Only a database that keeps Claude Code's lines; codex and pi
+    # share claude_code's other views and must not get these.
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_raw_entries'"
+    ).fetchone():
+        return False
+    from flex.core import ensure_ops_table
+    from flex.modules.claude_code.manage.repeats import ensure as ensure_repeats
+    ensure_ops_table(conn)
+    from flex.modules.claude_code.manage.speaker import fill as fill_speaker
+    ensure_repeats(conn)  # transcript and tool_uses read it
+    fill_speaker(conn)    # transcript reads it, so it is whole before the view is
     row = conn.execute(
-        "SELECT MAX(timestamp) FROM _ops WHERE operation = 'install_views'"
+        "SELECT MAX(timestamp) FROM _ops WHERE operation = 'install_native_views'"
     ).fetchone()
     last_install = row[0] if row and row[0] else 0
-    stale = any(f.stat().st_mtime > last_install for f in view_dir.glob('*.sql'))
-    if stale:
-        install_views(conn, view_dir)
-        conn.commit()
-        print(f"[worker] Auto-synced views from {view_dir}", file=sys.stderr)
-
-
-def _heal_delegations(conn: sqlite3.Connection) -> int:
-    """Backfill delegation edges for sessions synced before progress-entry detection.
-
-    Finds sessions with Task tool_ops but no delegation edges, parses their
-    JSONLs to extract delegation relationships, and inserts missing edges.
-    Handles two JSONL formats:
-      - New: agentId in progress entries, matched via parentToolUseID
-      - Old: agentId in user entries (Task result rendered as user message),
-             matched to preceding assistant Task tool_use by proximity
-    Idempotent — unique index on (chunk_id, child_session_id) prevents dupes.
-    """
-    gap_sessions = conn.execute("""
-        SELECT DISTINCT es.source_id
-        FROM _edges_tool_ops t
-        JOIN _edges_source es ON t.chunk_id = es.chunk_id
-        WHERE t.tool_name IN ('Task', 'Agent')
-        AND es.source_id NOT IN (
-            SELECT DISTINCT parent_source_id
-            FROM _edges_delegations
-            WHERE parent_source_id IS NOT NULL
-        )
-    """).fetchall()
-
-    if not gap_sessions:
-        return 0
-
-    inserted = 0
-    for (session_id,) in gap_sessions:
-        jsonl_path = find_jsonl(session_id)
-        if not jsonl_path or not jsonl_path.exists():
-            continue
-
-        try:
-            with open(jsonl_path, 'r') as f:
-                content = f.read()
-        except Exception:
-            continue
-
-        if 'agentId' not in content:
-            continue
-
-        lines = content.split('\n')
-
-        # Collect Task tool_use blocks: tool_use_id -> (line_num, ts)
-        # and line_num -> tool_use_id for proximity matching
-        tool_use_info = {}   # tool_use_id -> (line_num, ts_int, agent_type)
-        task_lines = []      # [(line_num, tool_use_id, ts_int)] ordered
-
-        for line_num_0, line in enumerate(lines):
-            line_num = line_num_0 + 1
-            if 'Task' not in line and 'Agent' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if e.get('type') != 'assistant':
-                continue
-            ts_int = 0
-            timestamp = e.get('timestamp')
-            if timestamp:
-                try:
-                    dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                    ts_int = int(dt.timestamp())
-                except Exception:
-                    pass
-            msg = e.get('message', {})
-            for block in msg.get('content', []):
-                if isinstance(block, dict) and block.get('type') == 'tool_use' \
-                        and block.get('name') in _DELEGATING_TOOLS:
-                    tuid = block.get('id', '')
-                    at = block.get('input', {}).get('subagent_type')
-                    tool_use_info[tuid] = (line_num, ts_int, at)
-                    task_lines.append((line_num, tuid, ts_int))
-
-        if not task_lines:
-            continue
-
-        # Strategy 1: progress entries (new format)
-        agent_to_parent = {}
-        for line in lines:
-            if 'agentId' not in line or 'progress' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if e.get('type') != 'progress':
-                continue
-            data = e.get('data', {})
-            if isinstance(data, str):
-                try:
-                    data = json.loads(data)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-            aid = data.get('agentId', '') if isinstance(data, dict) else ''
-            ptuid = e.get('parentToolUseID', '')
-            if aid and ptuid and aid not in agent_to_parent:
-                agent_to_parent[aid] = ptuid
-
-        # Strategy 2: user entries with "agentId: xxx" (old format)
-        # Task results rendered as user messages with tool_result content.
-        # Match each to the nearest preceding Task tool_use line.
-        user_delegations = []  # (chunk_id, spawned, ts_int, session_id)
-        for line_num_0, line in enumerate(lines):
-            line_num = line_num_0 + 1
-            if 'agentId' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if e.get('type') != 'user':
-                continue
-            # Search raw JSON — agentId can be nested in tool_result.content
-            agent_match = re.search(r'agentId: ([a-f0-9]+)', line)
-            if not agent_match:
-                continue
-            aid = agent_match.group(1)
-            # Match via tool_use_id in tool_result, fall back to proximity
-            msg = e.get('message', {})
-            msg_content = msg.get('content', [])
-            result_tuid = None
-            if isinstance(msg_content, list):
-                for item in msg_content:
-                    if isinstance(item, dict) and item.get('type') == 'tool_result':
-                        result_tuid = item.get('tool_use_id', '')
-                        break
-            best = None
-            if result_tuid and result_tuid in tool_use_info:
-                best = tool_use_info[result_tuid]  # (line_num, ts, at)
-            else:
-                for tl, tuid, ts in task_lines:
-                    if tl < line_num:
-                        best_at = tool_use_info.get(tuid, (None, None, None))[2]
-                        best = (tl, ts, best_at)
-            if best:
-                chunk_id = f"{session_id}_{best[0]}"
-                spawned = f"agent-{aid}"
-                best_at = best[2] if len(best) > 2 else None
-                user_delegations.append((chunk_id, spawned, best[1], session_id, best_at))
-
-        # Merge: progress-based takes precedence, user-based fills remainder
-        seen = set()
-        delegation_pairs = []
-
-        for aid, ptuid in agent_to_parent.items():
-            if ptuid not in tool_use_info:
-                continue
-            line_num, ts_int, at = tool_use_info[ptuid]
-            chunk_id = f"{session_id}_{line_num}"
-            spawned = f"agent-{aid}"
-            key = (chunk_id, spawned)
-            if key not in seen:
-                seen.add(key)
-                delegation_pairs.append((chunk_id, spawned, ts_int, session_id, at))
-
-        for chunk_id, spawned, ts_int, sid, at in user_delegations:
-            key = (chunk_id, spawned)
-            if key not in seen:
-                seen.add(key)
-                delegation_pairs.append((chunk_id, spawned, ts_int, sid, at))
-
-        # Insert
-        for chunk_id, spawned, ts_int, sid, at in delegation_pairs:
-            exists = conn.execute(
-                "SELECT 1 FROM _raw_chunks WHERE id = ?", (chunk_id,)
-            ).fetchone()
-            if not exists:
-                continue
-            ensure_source_exists(conn, spawned)
-            try:
-                conn.execute("""
-                    INSERT OR IGNORE INTO _edges_delegations
-                    (chunk_id, child_session_id, agent_type, created_at, parent_source_id)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (chunk_id, spawned, at, ts_int, sid))
-                inserted += 1
-                _upsert_chunk_rollup(conn, chunk_id)
-            except Exception:
-                pass
-
-    if inserted > 0:
-        conn.commit()
-        log_op(conn, 'heal_delegations', '_edges_delegations',
-               params={'inserted': inserted, 'gap_sessions': len(gap_sessions)})
-        conn.commit()
-
-    return inserted
-
-
-def _run_enrichment_cycle(conn, graph_threshold=50):
-    """Run the full enrichment cycle — everything heals within one pass.
-
-    Steps: reembed sources (unconditional) → graph (if stale) → community labels
-    (after graph) → file graph → delegation graph → fingerprints → repo_project
-    → delegation edge heal → NULL embed sweep → view sync.
-    """
-    t0 = time.time()
-
-    print("[enrich] Starting enrichment cycle", file=sys.stderr)
-
-    # 1. Unconditional: reembed sources (~1-3s, mean-pool aggregation, no ONNX)
-    if reembed_sources:
-        try:
-            reembed_sources(conn)
-        except Exception as e:
-            print(f"[enrich] Reembed error: {e}", file=sys.stderr)
-
-    # 2. Warmup rebuild — unconditional, decoupled from graph staleness.
-    # Per-session reactive updates happen during scan_sessions() via _update_warmup(),
-    # but the batch rebuild catches anything missed (e.g. backfill sessions).
-    if rebuild_warmup_types:
-        try:
-            rebuild_warmup_types(conn)
-        except Exception as e:
-            print(f"[enrich] Warmup rebuild error: {e}", file=sys.stderr)
-
-    # 3. Graph rebuild — unconditional (~4s at 4K sources, free at 30min cadence)
-    if rebuild_source_graph:
-        print("[enrich] Rebuilding graph...", file=sys.stderr)
-        try:
-            rebuild_source_graph(conn)
-            # Community labels depend on graph — rebuild immediately after
-            if rebuild_community_labels:
-                rebuild_community_labels(conn)
-            print(f"[enrich] Graph rebuilt in {time.time()-t0:.1f}s", file=sys.stderr)
-        except Exception as e:
-            print(f"[enrich] Graph error: {e}", file=sys.stderr)
-
-    # 4. File co-edit graph (early-exit if no SOMA file identity data, ~2-5s)
-    if rebuild_file_graph:
-        try:
-            rebuild_file_graph(conn)
-        except Exception as e:
-            print(f"[enrich] File graph error: {e}", file=sys.stderr)
-
-    # 5. Delegation graph (early-exit if no delegation data, ~1-2s)
-    if rebuild_delegation_graph:
-        try:
-            rebuild_delegation_graph(conn)
-        except Exception as e:
-            print(f"[enrich] Delegation graph error: {e}", file=sys.stderr)
-
-    # 6. Incremental fingerprints
-    if run_fingerprints:
-        try:
-            n = run_fingerprints(conn)
-            if n > 0:
-                print(f"[enrich] {n} sessions fingerprinted", file=sys.stderr)
-        except Exception as e:
-            print(f"[enrich] Fingerprint error: {e}", file=sys.stderr)
-
-    # 7. Recover launch context before deriving any repository attribution.
-    # This is additive and becomes a cheap no-op once the backlog is healed.
-    try:
-        from flex.modules.claude_code.manage.session_scope import backfill_primary_cwds
-        n = backfill_primary_cwds(conn)
-        if n > 0:
-            conn.commit()
-            print(f"[enrich] {n} session launch cwd values recovered", file=sys.stderr)
-    except Exception as e:
-        print(f"[enrich] Session cwd recovery error: {e}", file=sys.stderr)
-
-    # 8. Incremental repo_project
-    if run_repo_project:
-        try:
-            n = run_repo_project(conn)
-            if n > 0:
-                print(f"[enrich] {n} sources attributed", file=sys.stderr)
-        except Exception as e:
-            print(f"[enrich] Repo project error: {e}", file=sys.stderr)
-
-    # 9. Heal delegation edges for sessions synced before progress-entry detection
-    try:
-        n = _heal_delegations(conn)
-        if n > 0:
-            print(f"[enrich] {n} delegation edges healed", file=sys.stderr)
-    except Exception as e:
-        print(f"[enrich] Delegation heal error: {e}", file=sys.stderr)
-
-    # 10. NULL embedding sweep — a SAFETY NET for chunks that missed the embed
-    # phase, not the drain. The tick runs a bounded sweep every ~2s; that is what
-    # clears the backlog.
-    #
-    # Unbounded, this call was the drain: it took the whole NULL backlog in one
-    # pass at ~12 chunks/s (sequence length is the wall), so a 20k backlog pinned
-    # enrichment — and the entire serial tick behind it — for ~28 minutes at 8GB
-    # RSS, while printing nothing. Measured by py-spy, not inferred.
-    #
-    # Bounded, it does the same job: whatever it leaves, the next tick's sweep and
-    # the next cycle take. A safety net must never outrun the thing it backs up.
-    try:
-        _sweep_t0 = time.time()
-        # batch_size=64, NOT the 500 default: the deadline is only tested BETWEEN
-        # batches, so the batch size IS the granularity of the bound. At 500 the
-        # first batch ran 188s against a 15s budget before anything checked the
-        # clock — a bound coarser than the work it bounds is not a bound.
-        n = _batch_embed_chunks(conn, batch_size=64, quiet=True,
-                                deadline=_sweep_t0 + _ENRICH_EMBED_BUDGET_S)
-        if n > 0:
-            print(f"[enrich] Embedded {n} orphaned chunks "
-                  f"in {time.time() - _sweep_t0:.0f}s", file=sys.stderr)
-    except Exception as e:
-        print(f"[enrich] Embed sweep error: {e}", file=sys.stderr)
-
-    # 9.5. Chunk rollup — MUST run before view auto-sync below. The curated
-    # chunks/messages views PK-probe _enrich_chunk_rollup instead of an
-    # inline aggregate; if a new view installs while the rollup is stale or
-    # empty, file_uuids/child_session_id/agent_type silently go NULL for
-    # every row until the next cycle repopulates it.
-    if rebuild_chunk_rollup:
-        try:
-            rebuild_chunk_rollup(conn)
-        except Exception as e:
-            print(f"[enrich] Chunk rollup error: {e}", file=sys.stderr)
-
-    # 10. View auto-sync — install views if .sql files changed since last install
-    try:
-        _check_and_sync_views(conn)
-    except Exception as e:
-        print(f"[enrich] View sync error: {e}", file=sys.stderr)
-
-    elapsed = time.time() - t0
-    print(f"[enrich] Cycle done in {elapsed:.1f}s", file=sys.stderr)
-
-
-_WATCH_HEALTH_META_KEY = 'watch_health'
-_EMBED_TICK_BUDGET_S = 1.5  # real per-tick embed budget — bounded, not full-drain
-# Catch-up mode: while the NULL backlog is deep the sweep is the primary embed path,
-# not a backstop, and 1.5s/tick would take hours to drain what a burst produces in
-# minutes. Both env-tunable; both still bounded (the loop is never monopolized).
-_EMBED_CATCHUP_THRESHOLD = int(os.environ.get("FLEX_EMBED_CATCHUP_THRESHOLD", "5000"))
-_EMBED_CATCHUP_BUDGET_S = float(os.environ.get("FLEX_EMBED_CATCHUP_BUDGET_S", "10"))
-# Enrichment's NULL sweep is a safety net behind the per-tick sweep above, so it
-# gets a safety net's budget. Unbounded it became the drain and pinned the tick
-# for ~28 minutes on a 20k backlog (py-spy, 2026-07-16).
-_ENRICH_EMBED_BUDGET_S = float(os.environ.get("FLEX_ENRICH_EMBED_BUDGET_S", "15"))
-# Vault scan: same reason, different corpus. A watched vault can be tens of
-# thousands of notes on a slow mount; its per-cell file cap is not a time cap.
-_MARKDOWN_TICK_BUDGET_S = float(os.environ.get("FLEX_MARKDOWN_TICK_BUDGET_S", "10"))
-
-# Event drain: runs FIRST in the serial tick, so it is the phase best positioned
-# to starve everything behind it. A save-storm across a watched vault arrives as
-# hundreds of paths; some embed inline. Over-budget events are re-queued, so the
-# only thing this bound costs is the tail's latency — one tick.
-_EVENT_DRAIN_BUDGET_S = float(os.environ.get("FLEX_EVENT_DRAIN_BUDGET_S", "10"))
-
-# A tick is meant to be ~2s (a stat-scan + a bounded sweep + a throttled reconcile).
-# This is a WARNING line, not a kill: some ticks legitimately run long (a 30-min
-# enrichment cycle, a cold graph rebuild). The point is that a tick eating the loop
-# must NAME ITSELF — silence is what let a blocked tick starve every corpus cell for
-# three days while the process sat at 400% CPU looking alive.
-TICK_BUDGET_WARN_S = float(os.environ.get("FLEX_TICK_BUDGET_WARN_S", "30"))
-
-# Enrichment is intentionally not a daemon thread: it needs its own SQLite
-# connection and the same OS semantic lease as refreshes.  The parent only
-# supervises one ordinary child in its service control group.
-_enrichment_child: subprocess.Popen | None = None
-_enrichment_retry_after = 0.0
-_ENRICHMENT_BUSY_RETRY_S = float(os.environ.get("FLEX_ENRICHMENT_BUSY_RETRY_S", "60"))
-
-
-def _poll_enrichment_child() -> int | None:
-    """Return a completed enrichment child's status and free its local slot."""
-    global _enrichment_child
-    if _enrichment_child is None:
-        return None
-    status = _enrichment_child.poll()
-    if status is None:
-        return None
-    _enrichment_child = None
-    return status
-
-
-def _launch_enrichment_child(cell_path: str | Path, graph_threshold: int) -> bool:
-    """Launch exactly one supervised enrichment child, inheriting service logs."""
-    global _enrichment_child
-    if _enrichment_child is not None:
+    files, queries = sorted(_NATIVE_VIEW_DIR.glob('*.sql')), _NATIVE_VIEW_DIR.with_name('native-presets')
+    if not files or not (force or any(f.stat().st_mtime > last_install for f in [*files, *queries.glob('*.sql')])):
         return False
-    child_env = os.environ.copy()
-    child_env["FLEX_EMBED_SERVICE_ONLY"] = "1"
-    _enrichment_child = subprocess.Popen(
-        [
-            sys.executable, "-m", "flex.modules.claude_code.compile.enrichment_runner",
-            "--cell-path", str(cell_path), "--graph-threshold", str(graph_threshold),
-        ],
-        env=child_env,
-    )
+    install_views(conn, _NATIVE_VIEW_DIR, prepare_provider_state=False, record_operation=False)
+    from flex.registry import FLEX_HOME
+    if (own := FLEX_HOME / 'views' / 'claude_code').is_dir():       # a computer's own views go on top
+        install_views(conn, own, prepare_provider_state=False, record_operation=False)
+    conn.commit()
+    from flex.manage.install_presets import install_native_presets
+    install_native_presets(conn, queries)
+    log_op(conn, 'install_native_views', '_views',
+           params={'views': [f.stem for f in files], 'source_dir': str(_NATIVE_VIEW_DIR)},
+           rows_affected=len(files), source='worker.py')
+    conn.commit()
+    print(f"[worker] Installed native views from {_NATIVE_VIEW_DIR}", file=sys.stderr)
     return True
-
-
-def _snapshot_watch_health(conn, invalidation_queue, watcher, last_reconcile_ts,
-                           phase_durations: dict) -> None:
-    """Persist watcher/queue/phase telemetry to _meta for cross-process health
-    reads (flex health / /health run in a separate process from the worker).
-    Best-effort only — never load-bearing for ingestion correctness, so any
-    failure here is swallowed rather than raised.
-    """
-    try:
-        payload = {
-            'enabled': invalidation_queue is not None,
-            'healthy': bool(watcher.healthy) if watcher is not None else None,
-            'backend': watcher.backend if watcher is not None else None,
-            'last_error': watcher.last_error if watcher is not None else None,
-            'last_reconcile_ts': last_reconcile_ts,
-            'reconciliation_required': (
-                invalidation_queue.reconciliation_required()
-                if invalidation_queue is not None else None
-            ),
-            'queue': invalidation_queue.stats() if invalidation_queue is not None else None,
-            'phase_durations_s': dict(phase_durations),
-            'updated_at': time.time(),
-        }
-        from flex.core import set_meta as _set_meta
-        _set_meta(conn, _WATCH_HEALTH_META_KEY, json.dumps(payload))
-    except Exception as e:
-        print(f"[worker] watch health snapshot error: {e}", file=sys.stderr)
-
-
-class _EventBackoff(RuntimeError):
-    """A prior path error is waiting for its retry deadline, not a new error."""
-
-    def __init__(self, retry_after: float):
-        self.retry_after = retry_after
-        super().__init__(f"targeted Claude sync waiting for retry at {retry_after:.3f}")
-
-
-def _drain_ready_invalidations(conn, invalidation_queue, size_cache, error_cache,
-                               phase_durations: dict) -> list:
-    """Process one ready event batch without losing dequeued invalidations.
-
-    ``drain_ready`` removes a batch before its handlers run.  Treat that as a
-    dequeue, not a successful acknowledgement: if either targeted handler
-    raises, restore the whole batch (at-least-once is safe for these idempotent
-    sync paths) and leave reconciliation visibly required.
-    """
-    ready = []
-    try:
-        now_mono = time.monotonic()
-        ready = invalidation_queue.drain_ready(now_mono)
-        claude_paths = [inv.source_path for inv in ready if inv.cell_name == 'claude_code']
-        if claude_paths:
-            _t0 = time.time()
-            stats = sync_session_paths(conn, claude_paths, size_cache, error_cache)
-            phase_durations['targeted_sync_s'] = time.time() - _t0
-            if stats.get('failed', 0):
-                raise RuntimeError(
-                    f"targeted Claude sync reported {stats['failed']} failed path(s)"
-                )
-            if stats.get('backoff_pending', 0):
-                raise _EventBackoff(stats['next_retry_after'])
-            if stats['synced'] > 0:
-                print(
-                    f"[worker] event-synced={stats['synced']} chunks={stats['chunks']}",
-                    file=sys.stderr,
-                )
-        corpus_events = [inv for inv in ready if inv.cell_name != 'claude_code']
-        if corpus_events:
-            _t0 = time.time()
-            if _corpus_path_drainer:
-                from flex.admission import try_heavy_lease
-                with try_heavy_lease(
-                    detail="claude worker semantic event drain",
-                ) as _event_lease:
-                    event_stats = _corpus_path_drainer(
-                        corpus_events, encode_fn=_daemon_encode,
-                        deadline=_t0 + _EVENT_DRAIN_BUDGET_S,
-                        semantic_allowed=_event_lease.acquired,
-                    )
-            else:
-                # Without a general provider path drainer,
-                # route Codex through its provider-native path
-                # reconciler instead of the Filesystem fallback, which must not
-                # mutate a coding-agent cell.
-                codex_events = [inv for inv in corpus_events if inv.cell_name == 'codex']
-                other_events = [inv for inv in corpus_events if inv.cell_name != 'codex']
-                event_stats = {'indexed': 0, 'failed': 0, 'deferred': []}
-                if codex_events:
-                    from flex.modules.codex.compile.worker import drain_codex_paths
-                    codex_stats = drain_codex_paths(
-                        codex_events, deadline=_t0 + _EVENT_DRAIN_BUDGET_S,
-                    )
-                    event_stats['indexed'] += codex_stats.get('indexed', 0)
-                    event_stats['failed'] += codex_stats.get('failed', 0)
-                    event_stats['deferred'].extend(codex_stats.get('deferred') or ())
-                if other_events and _filesystem_path_drainer:
-                    fallback_stats = _filesystem_path_drainer(other_events)
-                    event_stats['indexed'] += fallback_stats.get('indexed', 0)
-                    event_stats['failed'] += fallback_stats.get('failed', 0)
-                    event_stats['deferred'].extend(fallback_stats.get('deferred') or ())
-                elif other_events:
-                    invalidation_queue.requeue(other_events)
-                    invalidation_queue.mark_reconciliation_required(
-                        {inv.cell_name for inv in other_events}
-                    )
-            phase_durations['corpus_targeted_sync_s'] = time.time() - _t0
-            if event_stats.get('failed', 0):
-                failed_events = event_stats.get('failed_events')
-                if failed_events is None:
-                    raise RuntimeError(
-                        f"corpus event drain reported {event_stats['failed']} failed path(s)"
-                    )
-                invalidation_queue.requeue(failed_events, reason="handler_failure")
-                invalidation_queue.mark_reconciliation_required(
-                    inv.cell_name for inv in failed_events
-                )
-            # Park, don't drop: an event that ran out of budget goes back
-            # on the queue with its original observed_at, so it is already
-            # past its quiet window and drains at the head of the next tick.
-            for _inv in event_stats.get('deferred') or ():
-                # A new callback may have arrived while this bounded handler
-                # ran. Merge instead of ordinary put(), which would let an
-                # older deferred kind/deadline overwrite newer queue state.
-                invalidation_queue.requeue((_inv,), reason="deferred")
-            if event_stats['indexed']:
-                print(f"[worker] corpus event-indexed={event_stats['indexed']}",
-                      file=sys.stderr)
-        return ready
-    except _EventBackoff as backoff:
-        # Do not record a delayed retry as another failure. Keep the batch
-        # visible and let the reconciliation scheduler wait for its real
-        # monotonic retry deadline instead of rescanning every heartbeat.
-        if ready:
-            invalidation_queue.requeue(ready, reason="backoff")
-            invalidation_queue.mark_reconciliation_required(
-                inv.cell_name for inv in ready
-            )
-        else:
-            invalidation_queue.mark_reconciliation_required('claude_code')
-        phase_durations['claude_next_retry_after'] = backoff.retry_after
-        return ready
-    except Exception:
-        # A handler may have partially completed before it raised. Retrying the
-        # complete batch is deliberate: both targeted sync paths are idempotent,
-        # while losing an event would conceal freshness debt until a later scan.
-        if ready:
-            invalidation_queue.requeue(ready)
-            invalidation_queue.mark_reconciliation_required(
-                inv.cell_name for inv in ready
-            )
-        else:
-            # A queue failure before yielding a batch has no safe scope.
-            invalidation_queue.mark_reconciliation_required()
-        raise
-
-
-_NO_DEBT_GENERATION = object()
-
-
-def _reconciliation_succeeded(invalidation_queue, stats: dict,
-                              *, cell_name: str = 'claude_code',
-                              debt_generation=_NO_DEBT_GENERATION) -> bool:
-    """A scan that reports failed paths is not a fresh reconciliation.
-
-    The Claude session scan is authoritative only for Claude debt. Corpus
-    invalidation debt remains visible until its own full reconciler reports a
-    cell-scoped completion receipt.
-    """
-    if stats.get('failed', 0) or stats.get('backoff_pending', 0):
-        invalidation_queue.mark_reconciliation_required(cell_name)
-        return False
-    if debt_generation is _NO_DEBT_GENERATION:
-        # Compatibility for direct callers that have no scan-start snapshot.
-        invalidation_queue.clear_reconciliation_required(cell_name)
-    elif debt_generation is not None:
-        invalidation_queue.clear_reconciliation_required(
-            cell_name, through_generation=debt_generation,
-        )
-    return True
-
-
-def _drain_corpus_reconciliation_debt(invalidation_queue, corpus_drainer,
-                                      *, encode_fn, semantic_allowed: bool,
-                                      filesystem_allowed: bool = True) -> None:
-    """Run corpus reconciliation and acknowledge only proven scoped receipts.
-
-    The aggregate corpus drainer does not return a cell receipt. Its registry
-    generation is the narrow durable proof available here: a debt cell must
-    advance during this invocation, finish with no pending work, and report no
-    registry reconciliation debt. The queue generation is compare-and-cleared
-    so a new callback during the scan survives a stale acknowledgement.
-    """
-    from flex.registry import list_cells
-
-    debt_cells = [
-        name for name in invalidation_queue.reconciliation_debt_cells()
-        if name not in {'claude_code', '__unknown__'}
-    ]
-    before = {cell['name']: cell for cell in list_cells()}
-    debt_generations = {
-        name: invalidation_queue.reconciliation_debt_generation(name)
-        for name in debt_cells
-    }
-
-    corpus_drainer(
-        encode_fn=encode_fn,
-        semantic_allowed=semantic_allowed,
-        filesystem_allowed=filesystem_allowed,
-    )
-
-    after = {cell['name']: cell for cell in list_cells()}
-    for name, debt_generation in debt_generations.items():
-        previous = before.get(name)
-        current = after.get(name)
-        if debt_generation is None or previous is None or current is None:
-            continue
-        if int(current.get('refresh_generation') or 0) <= int(
-            previous.get('refresh_generation') or 0
-        ):
-            continue
-        if int(current.get('refresh_pending') or 0) != 0:
-            continue
-        if bool(current.get('reconciliation_required')):
-            continue
-        invalidation_queue.clear_reconciliation_required(
-            name, through_generation=debt_generation,
-        )
-
-
-def daemon_loop(interval=2, invalidation_queue=None, watcher=None,
-                reconcile_interval: float | None = None):
-    """Main daemon loop.
-
-    Args:
-        interval: Scheduling heartbeat in seconds (default 2). Legacy
-                  scanners (docpac, markdown, coding-agent watch) and the
-                  polling fallback keep ticking at this cadence unchanged.
-        invalidation_queue: Optional flex.watch.InvalidationQueue. When
-                  None (the default), Claude Code ingestion uses the
-                  original every-tick full-tree scan_sessions() — exact
-                  legacy polling behavior, unchanged. When provided, each
-                  tick drains ready invalidations for path-targeted sync
-                  and a slower periodic scan_sessions() call becomes the
-                  reconciliation authority instead.
-        watcher: Optional flex.watch.Watcher — used only to read/refresh
-                  backend health each tick and to react to backend death.
-        reconcile_interval: Reconciliation cadence in seconds when
-                  invalidation_queue is provided. Defaults to 60s.
-    """
-    global _enrichment_retry_after
-    # Resolve cell
-    cell_path = resolve_cell('claude_code')
-    if not cell_path:
-        print("[worker] FATAL: claude_code cell not found in registry", file=sys.stderr)
-        sys.exit(1)
-
-    print("[flex-worker] Starting chunk-atom daemon", file=sys.stderr)
-    print(f"  Target: {cell_path}", file=sys.stderr)
-    print(f"  Interval: {interval}s", file=sys.stderr)
-
-    # Do not initialize the semantic runtime on the capture thread. Model load
-    # can take tens of seconds and is unrelated to publishing source text,
-    # metadata, relationships, and FTS. The admitted semantic sweep below loads
-    # it lazily after the startup grace; structural event handling starts now.
-
-    conn = sqlite3.connect(str(cell_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row  # enrichment functions use column-name access
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-
-    # Ensure all tables exist (fresh cell bootstrap)
-    _ensure_core_tables(conn)
-    _ensure_content_tables(conn)
-
-    # Ensure SOMA identity tables exist
-    if soma_ensure_tables:
-        soma_ensure_tables(conn)
-
-    # Stock presets are executable file contracts, not install-time snapshots.
-    # Validate them without opening a write transaction or copying SQL.
-    try:
-        from flex.manage.install_presets import ensure_cell_presets
-        ensure_cell_presets(conn, "claude-code")
-    except Exception as exc:
-        # Capture remains authoritative even if query-contract validation fails;
-        # keep the worker alive and let the next deployment/reconciliation retry.
-        print(f"[worker] preset contract validation error: {exc}", file=sys.stderr)
-
-    if _corpus_drainer or _filesystem_scanner:
-        print("  Corpus indexing: enabled", file=sys.stderr)
-
-    ENRICHMENT_INTERVAL = 30 * 60   # 30 minutes — graph, fingerprints, repo_project
-    GRAPH_STALENESS_THRESHOLD = 50  # sessions since last graph build
-
-    last_soma_heal = time.time()
-    last_filesystem_reconcile = 0.0
-    corpus_thread = None
-    worker_start = time.time()
-    SEMANTIC_STARTUP_GRACE = 120  # capture/events must run + prove stable first
-
-    # Enrichment cadence PERSISTS across restarts (in _meta) so a (re)start does
-    # NOT reset the 30-min clock. Seeding to 0 fired the heavy cycle on the FIRST
-    # tick of every restart → fat (~2.9G) python → external SIGKILL under memory
-    # pressure → restart → re-fire → crash-loop, and capture never reached steady
-    # state. With a persisted timestamp the cycle runs only when genuinely due;
-    # absent a stored value (existing cell's first run / fresh cell) we defer one
-    # interval rather than firing immediately. The startup grace below keeps the
-    # heavy pass off the vulnerable first ticks, so a kill mid-cycle (before the
-    # timestamp can be re-persisted) cannot instantly re-trigger it on restart.
-    from flex.core import get_meta, set_meta
-    try:
-        _le = get_meta(conn, 'last_enrichment_ts')
-        last_enrichment = float(_le) if _le else time.time()
-    except (TypeError, ValueError):
-        last_enrichment = time.time()
-
-    # Size/error caches — empty dicts trigger full initial scan on first tick.
-    # Shared identically between the polling path and (when enabled) the
-    # event + reconciliation paths, per the technical contract.
-    size_cache: dict = {}
-    error_cache: dict = {}
-
-    use_events = invalidation_queue is not None
-    RECONCILE_INTERVAL = reconcile_interval or DEFAULT_RECONCILE_INTERVAL
-    # When the full registry watch topology is still initializing, let ready
-    # source events publish before the cold full-tree reconciliation. That
-    # reconciliation remains due on the ordinary interval and is still the
-    # missed-event authority; it simply may not monopolize the worker's very
-    # first tick while live events are already waiting. Polling/test paths keep
-    # the historical immediate reconciliation behavior.
-    last_reconcile = (
-        time.time()
-        if watcher is not None and getattr(watcher, "_starting", False)
-        else 0.0
-    )
-    # A failed JSONL gets an exponential monotonic retry deadline. Keep its
-    # debt visible, but do not turn a 2s heartbeat into a full-tree scan loop.
-    next_claude_reconcile_after = 0.0
-    _phase_durations: dict = {}
-
-    if use_events:
-        _snapshot_watch_health(conn, invalidation_queue, watcher, None, _phase_durations)
-
-    while True:
-        _tick_start = time.time()
-        # Clear per tick. This dict is built once, outside the loop; leaving last
-        # tick's values in it made SLOW TICK attribute phases that did not run —
-        # a 49.8s tick reported enrichment_s=101.1s (from a tick minutes earlier)
-        # and unaccounted went NEGATIVE, which is the only reason it was caught.
-        # Instrumentation that carries stale values is not instrumentation; it is
-        # a second bug wearing the first one's uniform.
-        _phase_durations.clear()
-        _enrichment_status = _poll_enrichment_child()
-        if _enrichment_status is not None:
-            if _enrichment_status == 0:
-                last_enrichment = time.time()
-                _enrichment_retry_after = 0.0
-                print("[worker] enrichment child completed", file=sys.stderr)
-            elif _enrichment_status == 75:
-                _enrichment_retry_after = time.time() + _ENRICHMENT_BUSY_RETRY_S
-                print("[worker] enrichment deferred by semantic admission; retry scheduled",
-                      file=sys.stderr)
-            else:
-                _enrichment_retry_after = time.time() + _ENRICHMENT_BUSY_RETRY_S
-                print(f"[worker] enrichment child exited {_enrichment_status}; retry scheduled",
-                      file=sys.stderr)
-        if use_events:
-            # Phase 0a: drain ready invalidations — cheap, wake-driven.
-            # Observer callbacks only enqueued; all I/O happens here.
-            try:
-                _drain_ready_invalidations(
-                    conn, invalidation_queue, size_cache, error_cache, _phase_durations,
-                )
-            except Exception as e:
-                print(f"[worker] Event drain error: {e}", file=sys.stderr)
-            _event_retry_after = _phase_durations.get('claude_next_retry_after')
-            if _event_retry_after is not None:
-                next_claude_reconcile_after = max(
-                    next_claude_reconcile_after, _event_retry_after,
-                )
-
-            # Watcher backend health — a dead observer thread forces
-            # reconciliation to become the sole correctness path, without
-            # restarting the daemon.
-            if watcher is not None:
-                try:
-                    watcher.check_health()
-                except Exception as e:
-                    watcher.mark_unhealthy(str(e))
-
-            # Phase 0b: periodic full reconciliation — the correctness
-            # authority. Runs on RECONCILE_INTERVAL, immediately on startup,
-            # and whenever the queue overflowed or the watcher is unhealthy.
-            _claude_retry_blocked = (
-                invalidation_queue.reconciliation_required('claude_code')
-                and time.monotonic() < next_claude_reconcile_after
-            )
-            due_reconcile = (
-                (
-                    not _claude_retry_blocked
-                    and (
-                        time.time() - last_reconcile > RECONCILE_INTERVAL
-                        or invalidation_queue.reconciliation_required('claude_code')
-                    )
-                )
-                or (watcher is not None and not watcher.healthy)
-            )
-            if due_reconcile:
-                try:
-                    _claude_debt_generation = (
-                        invalidation_queue.reconciliation_debt_generation('claude_code')
-                    )
-                    _t0 = time.time()
-                    stats = scan_sessions(conn, size_cache, error_cache)
-                    _phase_durations['reconcile_s'] = time.time() - _t0
-                    if stats['synced'] > 0:
-                        print(
-                            f"[worker] reconcile synced={stats['synced']} chunks={stats['chunks']}",
-                            file=sys.stderr,
-                        )
-                    if _reconciliation_succeeded(
-                        invalidation_queue, stats,
-                        debt_generation=_claude_debt_generation,
-                    ):
-                        last_reconcile = time.time()
-                        next_claude_reconcile_after = 0.0
-                    else:
-                        next_claude_reconcile_after = max(
-                            next_claude_reconcile_after,
-                            stats.get('next_retry_after') or 0.0,
-                        )
-                        print(
-                            "[worker] Reconcile retained debt: "
-                            f"failed={stats.get('failed', 0)} "
-                            f"backoff={stats.get('backoff_pending', 0)}",
-                            file=sys.stderr,
-                        )
-                except Exception as e:
-                    print(f"[worker] Reconcile error: {e}", file=sys.stderr)
-                    # Do NOT advance last_reconcile on failure — a failed
-                    # reconcile is exactly when the backstop is needed, so leave
-                    # the clock so due_reconcile fires again on a near tick
-                    # instead of waiting the full RECONCILE_INTERVAL.
-                _snapshot_watch_health(conn, invalidation_queue, watcher, last_reconcile, _phase_durations)
-        else:
-            # Phase 0: no event source wired — exact legacy polling behavior.
-            try:
-                stats = scan_sessions(conn, size_cache, error_cache)
-                if stats['synced'] > 0:
-                    print(f"[worker] synced={stats['synced']} chunks={stats['chunks']}",
-                          file=sys.stderr)
-            except Exception as e:
-                print(f"[worker] Scan error: {e}", file=sys.stderr)
-
-        # Sweep NULL embeddings every tick — catches interrupted flex init,
-        # failed embeds, or any other orphaned chunks. Bounded to a real
-        # per-tick wall-clock budget (not just a small ONNX batch size) so a
-        # large backlog cannot monopolize the 2s loop; the remainder is
-        # picked up on the next tick and the 30min enrichment sweep.
-        # Agent refreshes already own the semantic lane. Keep capture and event
-        # drains live while they run, but leave NULL embeddings durable for the
-        # next idle tick. Even the adaptive probe cannot interrupt one unusually
-        # expensive batch after it starts, so overlapping it with a provider
-        # refresh can still freeze convergence for minutes.
-        from flex.admission import try_heavy_lease
-        _semantic_lease = try_heavy_lease(detail="claude worker semantic sweep/corpus")
-        _semantic_allowed = _semantic_lease.acquired
-        if (time.time() - worker_start > SEMANTIC_STARTUP_GRACE
-                and _semantic_allowed):
-            try:
-                _t0 = time.time()
-                # Catch-up: a steady-state constant must not govern bulk work. 1.5s/tick
-                # is right when the sweep is a backstop trickling in stragglers; it is
-                # wrong when it is the primary path draining a real backlog (a restart,
-                # an interrupted init, or — since capture stopped embedding inline —
-                # every burst of new sessions). Widen the budget while behind, decay to
-                # steady state once caught up. The tick still cannot be monopolized: the
-                # ceiling is bounded and the phases below still run every tick.
-                _null_backlog = conn.execute(
-                    "SELECT COUNT(*) FROM _raw_chunks WHERE embedding IS NULL AND content IS NOT NULL"
-                ).fetchone()[0]
-                _budget = (_EMBED_CATCHUP_BUDGET_S if _null_backlog > _EMBED_CATCHUP_THRESHOLD
-                           else _EMBED_TICK_BUDGET_S)
-                swept = _batch_embed_chunks(
-                    conn, batch_size=64, quiet=True, deadline=_t0 + _budget,
-                )
-                _phase_durations['embed_sweep_s'] = time.time() - _t0
-                if swept > 0:
-                    conn.commit()
-                    _mode = " (catch-up)" if _budget != _EMBED_TICK_BUDGET_S else ""
-                    print(f"[worker] Embedded {swept} chunks{_mode}, {_null_backlog - swept} remaining",
-                          file=sys.stderr)
-            except Exception as e:
-                print(f"[worker] Embed sweep error: {e}", file=sys.stderr)
-        elif time.time() - worker_start > SEMANTIC_STARTUP_GRACE:
-            print("[worker] semantic sweep deferred: semantic work already active",
-                  file=sys.stderr)
-        # The local worker owns capture and structural freshness. Release the
-        # semantic lane before aggregate corpus reconciliation so a slow
-        # provider cannot make source publication wait behind inline vectors;
-        # dedicated refresh/enrichment work drains that durable semantic debt.
-        _semantic_lease.close()
-
-        # Corpus reconciliation is a correctness backstop across independent
-        # providers and may legitimately take minutes. Run at most one in a
-        # daemon thread so it cannot freeze the main capture/event loop. This
-        # worker excludes Filesystem from that aggregate job: named filesystem
-        # events and debt are settled synchronously above by their exact owner.
-        if _corpus_drainer:
-            if corpus_thread is None or not corpus_thread.is_alive():
-                def _run_corpus_reconciliation():
-                    try:
-                        from flex.admission import try_heavy_lease
-                        with try_heavy_lease(
-                            detail="corpus reconciliation",
-                        ) as corpus_lease:
-                            if use_events:
-                                _drain_corpus_reconciliation_debt(
-                                    invalidation_queue, _corpus_drainer,
-                                    encode_fn=_daemon_encode,
-                                    semantic_allowed=corpus_lease.acquired,
-                                    filesystem_allowed=False,
-                                )
-                            else:
-                                _corpus_drainer(
-                                    encode_fn=_daemon_encode,
-                                    semantic_allowed=corpus_lease.acquired,
-                                    filesystem_allowed=False,
-                                )
-                    except Exception as exc:
-                        print(f"[worker] Corpus drain error: {exc}", file=sys.stderr)
-
-                corpus_thread = threading.Thread(
-                    target=_run_corpus_reconciliation,
-                    name="corpus-reconciliation",
-                    daemon=True,
-                )
-                corpus_thread.start()
-        elif (_filesystem_scanner
-              and time.monotonic() - last_filesystem_reconcile
-              >= FILESYSTEM_RECONCILE_INTERVAL):
-            try:
-                _fs0 = time.time()
-                _filesystem_scanner()
-                last_filesystem_reconcile = time.monotonic()
-                _phase_durations['filesystem_scan_s'] = time.time() - _fs0
-            except Exception as e:
-                print(f"[worker] Filesystem drain error: {e}", file=sys.stderr)
-        # Secondary local cells (e.g. chat exports)
-        if _secondary_cell_drainer:
-            try:
-                _sd0 = time.time()
-                _secondary_cell_drainer()
-                _phase_durations['secondary_drain_s'] = time.time() - _sd0
-            except Exception as e:
-                print(f"[worker] Secondary cell drain error: {e}", file=sys.stderr)
-
-        # Markdown vault scan (lifecycle='watch' cells) — bounded. A vault can hold
-        # tens of thousands of notes on a slow mount (/mnt/c under WSL); unbounded,
-        # its walk+index stalled this serial tick for minutes and starved every
-        # phase behind it, including capture. Durable cursor: the rest resumes next
-        # tick. Shares the sweep's budget shape, not a new knob.
-        if _markdown_scanner:
-            try:
-                _md0 = time.time()
-                _markdown_scanner(deadline=_md0 + _MARKDOWN_TICK_BUDGET_S)
-                _phase_durations['markdown_scan_s'] = time.time() - _md0
-            except Exception as e:
-                print(f"[worker] Markdown scan error: {e}", file=sys.stderr)
-
-        # SOMA identity heal + optional eternity backup (24h cycle)
-        if soma_heal and time.time() - last_soma_heal > 24 * 3600:
-            try:
-                soma_heal(conn)
-                last_soma_heal = time.time()
-            except Exception as e:
-                print(f"[worker] SOMA heal error: {e}", file=sys.stderr)
-                last_soma_heal = time.time()
-            # Eternity backup — opt-in via ~/.flex/config.json {"eternity": {"auto_backup": true}}
-            try:
-                import json as _json
-                _cfg_path = FLEX_HOME / "config.json"
-                if _cfg_path.exists():
-                    _cfg = _json.loads(_cfg_path.read_text())
-                    if _cfg.get("eternity", {}).get("auto_backup", False):
-                        from flex.modules.soma.lib.eternity.eternity import Eternity
-                        Eternity().run()
-            except Exception as e:
-                print(f"[worker] eternity backup error: {e}", file=sys.stderr)
-
-        # Enrichment cycle — full heal pass (30-min cadence, persisted across
-        # restarts). Startup grace keeps the heavy pass off the first ticks:
-        # capture runs first and the worker proves it survives, so a kill
-        # mid-cycle cannot instantly re-trigger it on the next start.
-        try:
-            _semantic_pending = get_meta(conn, 'semantic_pending') == '1'
-        except Exception:
-            _semantic_pending = False
-        if (time.time() - worker_start > SEMANTIC_STARTUP_GRACE
-                and time.time() >= _enrichment_retry_after
-                and (_semantic_pending
-                     or time.time() - last_enrichment > ENRICHMENT_INTERVAL)):
-            try:
-                _overdue = (time.time() - last_enrichment) / 60.0
-                if _launch_enrichment_child(cell_path, GRAPH_STALENESS_THRESHOLD):
-                    print(f"[worker] enrichment: child launched (due {_overdue:.0f} min ago)",
-                          file=sys.stderr)
-            except Exception as e:
-                _enrichment_retry_after = time.time() + _ENRICHMENT_BUSY_RETRY_S
-                print(f"[worker] enrichment launch error: {e}", file=sys.stderr)
-
-        # Heartbeat: stamp the END of every tick, not just after a reconcile.
-        # There was no way to tell a BUSY worker from a WEDGED one — both are a
-        # live pid at high CPU printing nothing. A tick that completes says so;
-        # a stale heartbeat is then a fact, not an inference. (`updated_at` in
-        # this payload is the timestamp health reads.)
-        _phase_durations['tick_s'] = time.time() - _tick_start
-        if use_events:
-            _snapshot_watch_health(conn, invalidation_queue, watcher, last_reconcile, _phase_durations)
-
-        # Name a phase that ate the loop. Every phase below capture — the embed
-        # sweep, the corpus reconcile, enrichment — is starved for exactly as long
-        # as any phase above it runs, and nothing used to say which one, or that
-        # anything was wrong at all.
-        if _phase_durations['tick_s'] > TICK_BUDGET_WARN_S:
-            slow = sorted(
-                ((k, v) for k, v in _phase_durations.items() if k != 'tick_s' and v is not None),
-                key=lambda kv: kv[1], reverse=True,
-            )[:3]
-            detail = " ".join(f"{k}={v:.1f}s" for k, v in slow)
-            # Report the time NO phase claims. A top-3 list looks authoritative
-            # while an unnamed phase eats the loop — 111s of tick against 63s of
-            # named phases is how the next starvation hides. If this number is
-            # large, the instrumentation is the bug, not the phases it names.
-            _named = sum(v for k, v in _phase_durations.items()
-                         if k != 'tick_s' and v is not None)
-            _unaccounted = _phase_durations['tick_s'] - _named
-            # Negative means the phases claim more time than the tick took, which
-            # is arithmetically impossible and therefore a bug in THIS reporting —
-            # stale entries, double counting, a timer spanning ticks. Say so
-            # instead of printing a quietly absurd number.
-            if _unaccounted < -0.5:
-                print(f"[worker] BUG: phase timings exceed tick by "
-                      f"{-_unaccounted:.1f}s — {dict(_phase_durations)}",
-                      file=sys.stderr)
-            print(
-                f"[worker] SLOW TICK {_phase_durations['tick_s']:.1f}s "
-                f"(budget {TICK_BUDGET_WARN_S:.0f}s) — {detail or 'no phase timings'}"
-                f" unaccounted={_unaccounted:.1f}s",
-                file=sys.stderr,
-            )
-
-        time.sleep(interval)
 
 
 if __name__ == "__main__":

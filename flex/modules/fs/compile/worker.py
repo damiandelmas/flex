@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import sys
 import time
 import unicodedata
 from collections import defaultdict, deque
@@ -16,7 +15,7 @@ from pathlib import Path
 from flex.modules.fs.compile.extract import ExtractedChunk, ExtractionResult, extract_file
 from flex.modules.fs.compile.index import (
     SidecarCallback, _compute_chunk_embeddings, _pool_source_embedding,
-    _resolve_embedder, apply_result, delete_source, index_file, refresh_wikilinks,
+    _resolve_embedder, apply_result, delete_source, index_file, links_due, refresh_wikilinks,
 )
 from flex.modules.fs.compile.schema import (
     DOCUMENT_PROFILE_VERSION, DocumentProfileState, ensure_schema,
@@ -94,7 +93,7 @@ def _latch_adapter(conn: sqlite3.Connection):
     """Load an optional provider-owned repository-latch adapter.
 
     The public filesystem compiler has no knowledge of a workspace-specific
-    manifest grammar. A private provider can opt in by setting
+    manifest grammar. A provider can opt in by setting
     ``FLEX_FILESYSTEM_LATCH_ADAPTER`` to an importable module that implements
     the small adapter methods used below.
     """
@@ -175,7 +174,6 @@ def reconcile_cell(conn: sqlite3.Connection, root: Path, *, embed_fn=None,
         )
         conn.commit()
     batch_wikilinks = defer_wikilinks and sidecar_callback is None
-    wikilinks_dirty = False
 
     for entry in entries:
         sig = _signature(entry)
@@ -199,9 +197,6 @@ def reconcile_cell(conn: sqlite3.Connection, root: Path, *, embed_fn=None,
                 _defer_wikilinks=batch_wikilinks,
             )
             stats[outcome.status] += 1
-            if (batch_wikilinks and entry.file_kind == "markdown"
-                    and outcome.status != "unchanged"):
-                wikilinks_dirty = True
             cache[entry.source_id] = sig
         except Exception as exc:
             failures.append(f"{entry.rel_path}: {exc}")
@@ -231,13 +226,11 @@ def reconcile_cell(conn: sqlite3.Connection, root: Path, *, embed_fn=None,
                 _defer_wikilinks=batch_wikilinks,
             ):
                 stats["deleted"] += 1
-                if batch_wikilinks:
-                    wikilinks_dirty = True
             cache.pop(source_id, None)
         except Exception as exc:
             failures.append(f"{source_id}: {exc}")
 
-    if wikilinks_dirty:
+    if links_due(conn):
         try:
             refresh_wikilinks(conn)
         except Exception as exc:
@@ -266,7 +259,8 @@ def _relative_source(root: Path, path: Path) -> str | None:
 def drain_paths(conn: sqlite3.Connection, root: Path, paths, *, embed_fn=None,
                 obsidian: bool | None = None, exclude=(),
                 file_kinds: tuple[str, ...] | None = None,
-                sidecar_callback: SidecarCallback | None = None) -> dict[str, int]:
+                sidecar_callback: SidecarCallback | None = None,
+                embed_enabled: bool | None = None) -> dict[str, int]:
     """Apply event-selected paths through the same validating atomic writer."""
     ensure_schema(conn)
     conn.commit()
@@ -297,6 +291,8 @@ def drain_paths(conn: sqlite3.Connection, root: Path, paths, *, embed_fn=None,
     use_obsidian = _bool_meta(conn, "obsidian") if obsidian is None else obsidian
     stats = {"indexed": 0, "empty": 0, "unchanged": 0, "skipped": 0, "deleted": 0}
     failures = []
+    batch_wikilinks = sidecar_callback is None
+    entries = []
     for raw_path in paths:
         path = Path(raw_path)
         source_id = _relative_source(root, path)
@@ -312,19 +308,28 @@ def drain_paths(conn: sqlite3.Connection, root: Path, paths, *, embed_fn=None,
             if not path.exists() and delete_source(
                 conn, source_id, obsidian=use_obsidian,
                 sidecar_callback=sidecar_callback,
+                _defer_wikilinks=batch_wikilinks,
             ):
                 stats["deleted"] += 1
                 continue
             stats["skipped"] += 1
             continue
+        entries.append(entry)
+    for entry in entries:
         try:
             outcome = index_file(
-                conn, entry, embed_fn=embed_fn, obsidian=use_obsidian,
-                sidecar_callback=sidecar_callback,
+                conn, entry, embed_fn=embed_fn, embed_enabled=embed_enabled,
+                obsidian=use_obsidian, sidecar_callback=sidecar_callback,
+                _defer_wikilinks=batch_wikilinks,
             )
             stats[outcome.status] += 1
         except Exception as exc:
             failures.append(f"{entry.rel_path}: {exc}")
+    if links_due(conn):
+        try:
+            refresh_wikilinks(conn)
+        except Exception as exc:
+            failures.append(f"wikilinks: {exc}")
     if latch_paths:
         for path in latch_paths:
             try:
@@ -653,14 +658,14 @@ def scan_filesystem_cells(cell_names=None) -> dict[str, int]:
                 file_kinds = tuple(kinds_value) if isinstance(kinds_value, list) else None
                 cache = _process_cache.setdefault(name, {})
                 # Lifecycle reconcile publishes structure only: inline embedding
-                # of new files (a large transcript is many chunks at ~10/s) used
-                # the whole 300 s child budget, so recall recorded no new file
-                # and restarted on the same ones every pass.
+                # of new files (a large transcript is many chunks) can use the whole child time
+                # budget, so a large database records no new file and restarts on the same ones
+                # every pass.
                 stats = reconcile_cell(
                     conn, Path(root_value), process_cache=cache, exclude=exclude,
                     file_kinds=file_kinds, embed_enabled=False,
                     # Resolve wikilinks once per pass, not per new file: each
-                    # per-file resolution read a whole table (~30 s on recall).
+                    # per-file resolution reads a whole table.
                     defer_wikilinks=True,
                 )
             signature, high_water = _state_signature(conn)
@@ -674,51 +679,6 @@ def scan_filesystem_cells(cell_names=None) -> dict[str, int]:
         finally:
             conn.close()
     return total
-
-
-def drain_reconciliation_debt(invalidation_queue) -> None:
-    """Settle exact Filesystem debt and acknowledge only a clean receipt."""
-    from flex.registry import list_cells
-
-    before = {cell['name']: cell for cell in list_cells()}
-    debt_cells = [
-        name for name in invalidation_queue.reconciliation_debt_cells()
-        if (before.get(name) or {}).get('cell_type') == 'filesystem'
-    ]
-    if not debt_cells:
-        return
-    debt_generations = {
-        name: invalidation_queue.reconciliation_debt_generation(name)
-        for name in debt_cells
-    }
-    print(
-        f"[filesystem-worker] debt: reconciling {', '.join(sorted(debt_cells))}",
-        file=sys.stderr,
-    )
-    scan_filesystem_cells(cell_names=debt_cells)
-
-    after = {cell['name']: cell for cell in list_cells()}
-    for name, debt_generation in debt_generations.items():
-        previous = before.get(name)
-        current = after.get(name)
-        if debt_generation is None or previous is None or current is None:
-            continue
-        if int(current.get('refresh_generation') or 0) <= int(
-            previous.get('refresh_generation') or 0
-        ):
-            continue
-        if int(current.get('refresh_pending') or 0) != 0:
-            continue
-        if bool(current.get('reconciliation_required')):
-            continue
-        invalidation_queue.clear_reconciliation_required(
-            name, through_generation=debt_generation,
-        )
-        print(
-            f"[filesystem-worker] debt committed: {name} "
-            f"generation={current.get('refresh_generation')}",
-            file=sys.stderr,
-        )
 
 
 def drain_filesystem_invalidations(invalidations) -> dict[str, int]:
@@ -764,6 +724,9 @@ def drain_filesystem_invalidations(invalidations) -> dict[str, int]:
                 stats = drain_paths(
                     conn, Path(root_value), paths, embed_fn=None,
                     exclude=exclude, file_kinds=file_kinds,
+                    # Text never waits for a model: a busy one would hold a page until the job is
+                    # stopped. The embedding lane takes a database whose files changed next.
+                    embed_enabled=False,
                 )
             changed = stats["indexed"] + stats["empty"] + stats["deleted"]
             total["indexed"] += changed
@@ -781,64 +744,3 @@ def drain_filesystem_invalidations(invalidations) -> dict[str, int]:
     return total
 
 
-def daemon_loop(interval: float = 2, *, invalidation_queue=None, watcher=None,
-                reconcile_interval: float | None = None) -> None:
-    """Run filesystem refresh when no coding-session worker owns the daemon."""
-    cadence = reconcile_interval or float(
-        os.environ.get("FLEX_CORPUS_RECONCILE_INTERVAL_S", "45")
-    )
-    last_reconcile = 0.0
-    while True:
-        if invalidation_queue is not None:
-            try:
-                ready = invalidation_queue.drain_ready(time.monotonic())
-                if ready:
-                    from flex.registry import list_cells
-                    code_names = {
-                        c['name'] for c in list_cells()
-                        if c.get('cell_type') == 'code' and c.get('active', 1)
-                    }
-                    code_events = [i for i in ready if i.cell_name in code_names]
-                    fs_events = [i for i in ready if i.cell_name not in code_names]
-                    if fs_events:
-                        drain_filesystem_invalidations(fs_events)
-                    if code_events:
-                        try:
-                            from flex.modules.engines import drain_corpus_paths
-                        except ImportError:
-                            # The filesystem worker can run without the optional
-                            # aggregate integration. Reconciliation below
-                            # remains the correctness floor for those cells.
-                            invalidation_queue.mark_reconciliation_required(
-                                {item.cell_name for item in code_events}
-                            )
-                        else:
-                            event_stats = drain_corpus_paths(code_events)
-                            for invalidation in event_stats.get('deferred') or ():
-                                invalidation_queue.put(invalidation)
-            except Exception as exc:
-                print(f"[filesystem-worker] event drain: {exc}", file=sys.stderr)
-        due = (
-            time.monotonic() - last_reconcile >= cadence
-            or (invalidation_queue is not None
-                and invalidation_queue.reconciliation_required())
-            or (watcher is not None and not watcher.healthy)
-        )
-        if due:
-            reconciled = True
-            try:
-                scan_filesystem_cells()
-            except Exception as exc:
-                reconciled = False
-                print(f"[filesystem-worker] filesystem reconcile: {exc}", file=sys.stderr)
-            try:
-                from flex.modules.fs.compile.index_code import scan_code_cells
-                scan_code_cells({})
-            except Exception as exc:
-                reconciled = False
-                print(f"[filesystem-worker] code reconcile: {exc}", file=sys.stderr)
-            if reconciled:
-                last_reconcile = time.monotonic()
-                if invalidation_queue is not None:
-                    invalidation_queue.clear_reconciliation_required()
-        time.sleep(interval)

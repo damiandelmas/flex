@@ -1,5 +1,5 @@
 -- @name: messages
--- @description: Chunk-level surface for claude_code cells. Tool ops, message type, delegation edges. Session title/message_count as breadcrumbs.
+-- @description: Chunk-level surface for claude_code databases. Tool ops, message type, delegation edges. Session title/message_count as breadcrumbs.
 -- id: unique per message. Format: {session_id}_{line_num}. vec_ops JOIN: JOIN chunks c ON v.id = c.id (or JOIN messages m for message-specific columns)
 -- session_id: the Claude Code session UUID. Same as sessions.session_id.
 -- child_session_id: non-NULL on Task chunks — follow to sessions for the spawned agent.
@@ -9,7 +9,8 @@
 -- file_body: actual file content for Write/Edit/Read/Bash chunks. NULL for non-file messages.
 --            For BM25 search across file bodies use @file-search preset (faster than LIKE).
 --            For inline inspection: WHERE file_body LIKE '%pattern%' AND tool_name IN ('Write', 'Edit')
--- exclude_paths: _meta key (JSON array of LIKE patterns) filters target_file. Chunks with NULL target_file pass through.
+-- branch_id: 0 on the path that stands; a prompt replaced by a rewind, and all that followed it, carries another number.
+-- exclude_paths: _meta key (JSON array of plain parts of paths, written from the setting of that name) filters target_file. Chunks with NULL target_file pass through.
 
 DROP VIEW IF EXISTS messages;
 CREATE VIEW messages AS
@@ -42,7 +43,7 @@ SELECT
           AND (
                 erc.role = 'output'
              OR erc.role IS NULL
-             OR erc.role NOT IN ('input','status')
+             OR erc.role NOT IN ('input','status','backup')
           )
         ORDER BY
             CASE
@@ -92,5 +93,7 @@ AND NOT EXISTS (
 AND NOT EXISTS (
     SELECT 1 FROM _meta m, json_each(m.value) j
     WHERE m.key = 'exclude_paths'
-      AND t.target_file LIKE '%' || j.value || '%'
-);
+      AND instr(t.target_file, j.value) > 0
+)
+-- A file's captured sections are rows of chunks and files, not messages; they carry no message type.
+AND EXISTS (SELECT 1 FROM _types_message mt WHERE mt.chunk_id = r.id AND mt.type IS NOT NULL);

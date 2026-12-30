@@ -6,8 +6,6 @@ pip upgrades. Uses urllib only — no extra dependencies.
 """
 import hashlib
 import os
-import sys
-import urllib.request
 from pathlib import Path
 
 FLEX_HOME = Path(os.environ.get("FLEX_HOME", Path.home() / ".flex"))
@@ -61,14 +59,9 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _progress_hook(block_num, block_size, total_size):
-    downloaded = block_num * block_size
-    if total_size > 0:
-        pct = min(100, downloaded * 100 // total_size)
-        mb = downloaded / (1 << 20)
-        total_mb = total_size / (1 << 20)
-        sys.stdout.write(f"\r  downloading: {mb:.1f}/{total_mb:.1f} MB ({pct}%)")
-        sys.stdout.flush()
+def _download(url: str, out: Path) -> None:
+    from flex.setup_steps import _parts
+    _parts().download(url, out, lambda line: print(f"  {line}", flush=True))
 
 
 def download_model(force: bool = False) -> Path:
@@ -98,11 +91,8 @@ def download_model(force: bool = False) -> Path:
         partial = target.with_suffix(target.suffix + ".part")
         print(f"  {name}")
         try:
-            partial.unlink(missing_ok=True)
-            urllib.request.urlretrieve(url, partial, reporthook=_progress_hook)
-            print()  # newline after progress
-        except Exception as e:
-            partial.unlink(missing_ok=True)
+            _download(url, partial)
+        except Exception as e:                  # what came is kept, and asking again goes on from there
             raise RuntimeError(
                 f"Failed to download {name} from {url}: {e}\n"
                 f"You can download manually and place in {dest}/"
