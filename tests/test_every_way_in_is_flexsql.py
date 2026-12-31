@@ -97,8 +97,13 @@ def test_the_same_statement_gives_the_same_answer_through_each(home, monkeypatch
     answer = ask(query)
     assert through_tool("notes", query)[1] == answer
     assert through_address(monkeypatch, "notes", query) == answer
-    cli.cmd_search(SimpleNamespace(cell="notes", query=query))
+    ended = 0
+    try:
+        cli.cmd_search(SimpleNamespace(cell="notes", query=query))
+    except SystemExit as stop:
+        ended = stop.code
     assert json.loads(capsys.readouterr().out) == answer
+    assert ended == (1 if "error" in answer else 0)         # a script that looks at the exit code is told as well
 
 
 def test_no_search_runs_in_the_server():

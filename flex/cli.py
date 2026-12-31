@@ -25,8 +25,9 @@ CLAUDE_DIR = Path.home() / ".claude"
 CLAUDE_JSON = Path.home() / ".claude.json"
 SYSTEMD_DIR = Path.home() / ".config" / "systemd" / "user"
 LAUNCHD_DIR = Path.home() / "Library" / "LaunchAgents"
-WORKER_DAEMON_ARGS = ["-m", "flex.daemon", "--no-refresh", "--no-background"]
-REFRESH_DAEMON_ARGS = ["-m", "flex.refresh", "--due"]
+# -P: services start in the home folder, and without it Python takes any json.py or queue.py there for its own.
+WORKER_DAEMON_ARGS = ["-P", "-m", "flex.daemon", "--no-refresh", "--no-background"]
+REFRESH_DAEMON_ARGS = ["-P", "-m", "flex.refresh", "--due"]
 
 
 def _runtime_setup_enabled() -> bool:
@@ -85,7 +86,9 @@ def _service_memory_limits(effective_mb: int | None = None) -> dict[str, int]:
         mcp_max = max(1024, int(override))
         worker_max = max(512, min(2048, mcp_max // 2))
     else:
-        mcp_max = max(1536, min(4096, effective // 4))
+        # The server holds the embedding model, which took 2.7 GB for a few short messages. Held below that it never
+        # makes a vector, so a small computer gives it what it needs and not a share. It is a ceiling and not a claim.
+        mcp_max = min(4096, max(1536, effective))
         # The common owner includes bounded compiler children and their file
         # cache. Retain the 12.5% lane but don't force an entire multi-repository
         # build plus live capture into a 2GiB ceiling.
@@ -358,7 +361,7 @@ def _install_systemd():
             "After=network.target\n\n"
             "[Service]\n"
             "Type=simple\n"
-            f"ExecStart={python} -m flex.serve --http --port 7134\n"
+            f"ExecStart={python} -P -m flex.serve --http --port 7134\n"
             "Restart=always\n"
             "RestartSec=5\n"
             "Environment=PYTHONUNBUFFERED=1\n"
@@ -464,6 +467,7 @@ def _install_launchd():
     <key>ProgramArguments</key>
     <array>
         <string>{python}</string>
+        <string>-P</string>
         <string>-m</string>
         <string>flex.daemon</string>
         <string>--no-refresh</string>
@@ -497,6 +501,7 @@ def _install_launchd():
     <key>ProgramArguments</key>
     <array>
         <string>{python}</string>
+        <string>-P</string>
         <string>-m</string>
         <string>flex.mcp_server</string>
         <string>--http</string>
@@ -529,6 +534,7 @@ def _install_launchd():
     <key>ProgramArguments</key>
     <array>
         <string>{python}</string>
+        <string>-P</string>
         <string>-m</string>
         <string>flex.refresh</string>
         <string>--due</string>
@@ -672,7 +678,7 @@ def _start_services_direct():
 
     if not _is_port_open(7134):
         _start("mcp",
-               [python, "-m", "flex.mcp_server", "--http", "--port", "7134"],
+               [python, "-P", "-m", "flex.mcp_server", "--http", "--port", "7134"],
                FLEX_HOME / "mcp.pid", log_dir / "mcp.log")
 
 
@@ -1288,10 +1294,37 @@ def cmd_search(args):
     """Hand the query to flexSQL through the flex tool's own function."""
     from flex.mcp_server import _execute_cell_query
 
+    query = args.query
+    if words := _plain_words(query):
+        print(f"flex search takes SQL. These words were looked for as they are; to ask by meaning, use vec_ops():  {words}", file=sys.stderr)
+        query = words
     notices: list[str] = []
-    print(_execute_cell_query(args.cell, args.query, notices=notices))
+    answer = _execute_cell_query(args.cell, query, notices=notices)
+    print(answer)
     for notice in notices:
         print(notice, file=sys.stderr)
+    try:
+        said = json.loads(answer)
+    except ValueError:
+        return
+    if isinstance(said, dict) and "error" in said:
+        sys.exit(1)
+
+
+_SQL_STARTS = ("select", "with", "values", "pragma", "explain", "insert", "update", "delete", "replace", "create", "drop", "alter",
+               "attach", "detach", "begin", "commit", "rollback", "analyze", "reindex", "vacuum", "savepoint", "release")
+
+
+def _plain_words(query: str) -> str | None:
+    """The search by words that a question typed without SQL asks for, or None where it is SQL or a saved query."""
+    import re
+    text = re.sub(r"\A(\s+|--[^\n]*(\n|\Z)|/\*.*?\*/)+", "", query, flags=re.S)
+    if not text or text[0] in "@.(;" or re.split(r"[^a-z]", text.lower(), maxsplit=1)[0] in _SQL_STARTS and re.search(r"[(*,;=]|\bfrom\b|\d", text, re.I):
+        return None
+    if re.match(r"(vec_ops|keyword|algebra)\s*\(", text, re.I):
+        return None
+    words = " ".join('"' + word.replace('"', "") + '"' for word in re.findall(r"\w[\w.'-]*", text))
+    return "SELECT id, snippet FROM keyword('" + words.replace("'", "''") + "') ORDER BY score DESC LIMIT 10" if words else None
 
 
 # ============================================================
@@ -1590,7 +1623,7 @@ def cmd_sync(args):
             receipt = _quiesce_services_for_exclusive_work()
             t0 = time.time()
             result = subprocess.run(
-                [sys.executable, "-m", "flex.modules.claude_code.manage.rebuild_all"],
+                [sys.executable, "-P", "-m", "flex.modules.claude_code.manage.rebuild_all"],
                 capture_output=True, text=True, timeout=600,
                 cwd=str(PKG_ROOT.parent),
             )
@@ -2120,7 +2153,7 @@ def cmd_settings(args):
 def cmd_health(args):
     """Show compact operational health."""
     from flex.health import (
-        module_problems, not_followed, refresh_problems, refresh_summary, watch_problems, watch_summary, watcher_summary,
+        module_problems, not_followed, refresh_problems, refresh_summary, server_state, watch_problems, watch_summary, watcher_summary,
     )
     from flex.registry import list_cells
     import json
@@ -2137,12 +2170,15 @@ def cmd_health(args):
     claude_cell = next((c for c in all_cells if c.get('name') == 'claude_code'), None)
     watcher = watcher_summary(cell_path=claude_cell.get('path') if claude_cell else None)
     problems = refresh_problems(cells, include_unlisted=True) + watch_problems(cells, include_unlisted=True, worker=watch["worker"])
+    server = server_state()
     summary = {
         "status": "degraded" if (
-            refresh["status"] == "degraded"
+            not server["answers"]
+            or refresh["status"] == "degraded"
             or watch["status"] == "degraded"
             or watcher["status"] == "degraded"
         ) else "ok",
+        "server": server,
         "refresh": refresh,
         "watch": watch,
         "watcher": watcher,
@@ -2156,6 +2192,7 @@ def cmd_health(args):
         return
 
     print(f"status: {summary['status']}")
+    print("server: " + ("answers" if server["answers"] else f"does not answer, so no agent can ask flex ({server['why']}). {server['next']}"))
     print(
         f"refresh: {refresh['refresh_cells']} databases, {refresh['problems']} problems, "
         f"{refresh['due']} due, {refresh['stale_running']} stale-running, "
@@ -2304,7 +2341,7 @@ def _ask(argv: list[str]) -> None:
 def _in_utf8() -> None:
     """Windows reads and writes text in an old code page unless told otherwise, and a session holds any text at all."""
     if sys.platform == "win32" and not sys.flags.utf8_mode:
-        sys.exit(subprocess.call([sys.executable, "-m", "flex.cli", *sys.argv[1:]], env={**os.environ, "PYTHONUTF8": "1"}))
+        sys.exit(subprocess.call([sys.executable, "-P", "-m", "flex.cli", *sys.argv[1:]], env={**os.environ, "PYTHONUTF8": "1"}))
 
 
 def main():
@@ -2542,7 +2579,8 @@ def main():
         else:
             parser.print_help()
     except KeyboardInterrupt:
-        print("\n  Interrupted. Run flex init again to resume.")
+        import shlex
+        print(f"\n  Interrupted. To go on where it stopped: flex {shlex.join(sys.argv[1:])}")
         sys.exit(130)
 
 

@@ -36,7 +36,7 @@ def definition(name: str, user: str) -> str:
     every = SERVICES[name][3]
     # pythonw has no console window.
     program = Path(sys.executable).with_name("pythonw.exe")
-    arguments = f"-X utf8 -m flex.windows_tasks run {name}"
+    arguments = f"-P -X utf8 -m flex.windows_tasks run {name}"
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>

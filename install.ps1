@@ -3,11 +3,12 @@
 #   irm https://getflex.dev/install.ps1 | iex
 #
 # To pass a word, as install.sh does:  & ([scriptblock]::Create((irm https://getflex.dev/install.ps1))) -SetAside
+# -Uninstall takes flex off; its databases stay.
 # It asks nothing and reads no session. What comes after is flex setup: getflex.dev/setup.
-param([switch]$SetAside, [switch]$Modal)
+param([switch]$SetAside, [switch]$Modal, [switch]$Uninstall)
 
 & {
-    param($SetAside, $Modal)
+    param($SetAside, $Modal, $Uninstall)
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'     # its bar makes downloads many times slower
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -46,7 +47,15 @@ param([switch]$SetAside, [switch]$Modal)
         Get-Checked "$site/releases/$wheel" "$tmp\$wheel" ((Get-Content "$tmp\sha256" -Raw).Substring(0, 64))
 
         # What is here is looked at by the new flex, before anything of it is installed. What it says beside its answer goes to a file.
-        function Step { param([string[]]$words) & cmd /c "`"$uv`" run --quiet --no-project --python 3.12 --with `"$tmp\$wheel`" python -X utf8 -m flex.setup_steps $($words -join ' ') 2>`"$tmp\said.txt`"" }
+        function Step { param([string[]]$words) & cmd /c "`"$uv`" run --quiet --no-project --python 3.12 --with `"$tmp\$wheel`" python -P -X utf8 -m flex.setup_steps $($words -join ' ') 2>`"$tmp\said.txt`"" }
+        if ($Uninstall) {
+            $answer = Step remove, --yes
+            if (-not $answer) { throw "flex: it could not be taken off: $(Get-Content "$tmp\said.txt" -Raw)" }
+            $done = $answer | ConvertFrom-Json
+            if (-not $done.ok) { throw "flex: $($done.why)" }
+            Write-Host "flex is taken off. What it held is still in $($done.stays.history): delete that folder to be rid of it too"
+            return
+        }
         $answer = Step look
         if (-not $answer) { throw "flex: this computer could not be looked at: $(Get-Content "$tmp\said.txt" -Raw)" }
         $seen = $answer | ConvertFrom-Json
@@ -92,4 +101,4 @@ param([switch]$SetAside, [switch]$Modal)
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
-} $SetAside $Modal
+} $SetAside $Modal $Uninstall

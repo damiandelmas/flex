@@ -887,7 +887,7 @@ def _refresh_graph(cell_path: str, cell_name: str):
         pass
     print(f"[docpac] graph refresh on {cell_name}...", file=sys.stderr)
     t0 = time.time()
-    subprocess.run([sys.executable, '-m', 'flex.manage.meditate',
+    subprocess.run([sys.executable, '-P', '-m', 'flex.manage.meditate',
                     '--cell', cell_path], check=True)
     elapsed = time.time() - t0
     print(f"[docpac] graph refresh done in {elapsed:.1f}s", file=sys.stderr)

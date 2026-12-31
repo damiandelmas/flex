@@ -1,6 +1,6 @@
 [project]
 name = "getflex"
-version = "0.60.0"
+version = "0.60.1"
 description = "Your Claude Code sessions, searchable: kept in SQLite on your computer, and asked in SQL by any agent there."
 license = "MIT"
 license-files = ["LICENSE"]

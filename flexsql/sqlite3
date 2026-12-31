@@ -1190,7 +1190,18 @@ def _trace(note: str, rows: int, began: float) -> None:
             trace.write(json.dumps({"note": note, "rows": rows, "seconds": round(time.monotonic() - began, 3)}) + "\n")
 
 
+def _has_vectors(database: Path) -> bool:
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as source:
+            return source.execute("SELECT 1 FROM (SELECT embedding FROM _raw_chunks LIMIT 200000) WHERE embedding IS NOT NULL LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return True         # it cannot be told, so the error that was met stands
+
+
 def _unanswered(target: ResolvedTarget, error: Exception) -> str:
+    if not _has_vectors(target.database):
+        return (f"{target.name} cannot be searched by meaning yet: none of its rows has a vector. They are made after a first setup, "
+                "and flex setup status says how far that is. keyword() finds words meanwhile")
     return (f"search by meaning on {target.name} goes through Qdrant, which did not answer: {error}. "
             "A database that is not in Qdrant says so in its _meta: vec:search = 'sqlite-vec'.")
 

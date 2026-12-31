@@ -53,7 +53,7 @@ def compile_path(path, name=None, flavor=None) -> dict:
     if flavor == 'docpac':
         # docpac's own pipeline owns the coordinate + sidecar + file_date backfill.
         subprocess.run(
-            [sys.executable, '-m', 'flex.modules.docpac.compile.init', str(p)],
+            [sys.executable, '-P', '-m', 'flex.modules.docpac.compile.init', str(p)],
             check=True)
         return {'flavor': 'docpac', 'name': name, 'path': str(p)}
 

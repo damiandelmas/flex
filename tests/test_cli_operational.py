@@ -1,4 +1,7 @@
 import argparse
+from pathlib import Path
+import re
+import os
 import json
 import sqlite3
 import subprocess
@@ -164,7 +167,7 @@ def test_top_level_search_dispatches_existing_handler(monkeypatch):
 
 @pytest.mark.parametrize(
     ("effective_mb", "mcp_max", "worker_max"),
-    [(4096, 1536, 768), (8192, 2048, 1024), (16384, 4096, 2048), (65536, 4096, 6144)],
+    [(4096, 4096, 768), (6144, 4096, 768), (8192, 4096, 1024), (16384, 4096, 2048), (65536, 4096, 6144)],
 )
 def test_service_memory_limits_scale_with_machine(
     monkeypatch, effective_mb, mcp_max, worker_max,
@@ -176,6 +179,7 @@ def test_service_memory_limits_scale_with_machine(
 
     assert limits["mcp_max"] == mcp_max
     assert limits["worker_max"] == worker_max
+    assert limits["mcp_high"] >= 2700, "the model takes that much, and held below it no message ever gets a vector"
     assert limits["mcp_high"] < limits["mcp_max"]
     assert limits["worker_high"] < limits["worker_max"]
 
@@ -553,7 +557,7 @@ def test_direct_start_worker_is_local_only(monkeypatch, tmp_path):
     cli._start_services_direct()
 
     assert launches[0][0] == [
-        sys.executable, "-m", "flex.daemon", "--no-refresh", "--no-background",
+        sys.executable, "-P", "-m", "flex.daemon", "--no-refresh", "--no-background",
     ]
     assert launches[0][1]["env"]["MALLOC_ARENA_MAX"] == "2"
 
@@ -860,3 +864,100 @@ class TestKillPidServicesScoping:
                 orphan.kill(); orphan.wait()
 
 
+def test_a_script_in_the_folder_a_service_starts_in_is_not_loaded(tmp_path):
+    """systemd starts flex in the home folder, where people keep a json.py or a queue.py of their own."""
+    import subprocess
+
+    from flex import cli
+
+    for name in ("json", "queue", "calendar", "mcp", "logging"):
+        (tmp_path / f"{name}.py").write_text("raise SystemExit('the wrong file was loaded')\n")
+    env = {**os.environ, "PYTHONPATH": str(Path(cli.__file__).parents[1]), "HOME": str(tmp_path), "FLEX_HOME": str(tmp_path / ".flex")}
+    for words in (cli.WORKER_DAEMON_ARGS[:3], cli.REFRESH_DAEMON_ARGS[:3], ["-P", "-m", "flex.serve"], ["-P", "-m", "flex.setup_steps"]):
+        done = subprocess.run([sys.executable, *words, "--help"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, (words, done.stderr[-400:])
+
+
+def test_nothing_of_flex_starts_python_from_the_current_folder():
+    """Every service entry and every child process: python -P -m, and never python -m."""
+    from flex import cli
+
+    root = Path(cli.__file__).parent
+    for file in root.rglob("*.py"):
+        text = file.read_text(encoding="utf-8")
+        assert not re.search(r"sys\.executable, ['\"]-m|python, \"-m|\{python\} -m|<string>\{python\}</string>\s*<string>-m", text), file
+    assert "-P -X utf8 -m" in (root / "windows_tasks.py").read_text()
+    for name in ("install.sh", "install.ps1"):
+        assert re.search(r"python -P [^\n]*-m flex\.setup_steps", (root.parent / name).read_text(encoding="utf-8")), name
+
+
+@pytest.mark.parametrize("typed, words", [
+    ("why is there no server", '"why" "is" "there" "no" "server"'),
+    ("what's the plan?", '"what\'\'s" "the" "plan"'),
+    ("select the best lamp", '"select" "the" "best" "lamp"'),
+    ("SELECT 1", None), ("select id from messages", None), ("  -- note\nWITH a AS (SELECT 1) SELECT * FROM a", None),
+    ("@orient", None), ("PRAGMA table_info('x')", None), ("keyword('a')", None), ("", None), ("???", None),
+])
+def test_plain_words_are_told_from_sql(typed, words):
+    from flex import cli
+
+    said = cli._plain_words(typed)
+    assert (words in said if words else said is None), said
+
+
+@pytest.mark.parametrize("answer, code", [('{"error": "no such table"}', 1), ('[{"error": "a column of that name"}]', 0), ("[]", 0), ("not json", 0)])
+def test_a_search_that_failed_does_not_end_with_0(monkeypatch, capsys, answer, code):
+    from flex import cli
+
+    monkeypatch.setattr("flex.mcp_server._execute_cell_query", lambda *a, **k: answer)
+    ended = 0
+    try:
+        cli.cmd_search(argparse.Namespace(cell="demo", query="SELECT 1", json=False))
+    except SystemExit as stop:
+        ended = stop.code
+    assert ended == code and answer in capsys.readouterr().out
+
+
+def test_an_interrupted_command_is_named_whole(monkeypatch, capsys):
+    from flex import cli
+
+    monkeypatch.setattr(sys, "argv", ["flex", "init", "--module", "codex"])
+    monkeypatch.setattr(cli, "cmd_init", lambda args: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert "flex init --module codex" in capsys.readouterr().out
+
+
+def test_health_says_when_the_server_does_not_answer(monkeypatch, capsys):
+    import http.server
+    import threading
+
+    from flex import cli, health
+
+    monkeypatch.setattr("flex.registry.list_cells", lambda: [])
+    monkeypatch.setattr("flex.health.local_worker_state", lambda: {"known": True, "active": True, "state": "active", "service": "w", "next": ""})
+
+    class Answers(http.server.BaseHTTPRequestHandler):
+        code = 200
+
+        def do_GET(self):
+            self.send_response(self.code)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Answers)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port, real = server.server_port, health.server_state
+    try:
+        assert real(port) == {"answers": True}
+        Answers.code = 500
+        assert not real(port)["answers"]
+    finally:
+        server.shutdown()
+        server.server_close()
+    monkeypatch.setattr(health, "server_state", lambda: real(port))
+    cli.cmd_health(argparse.Namespace(json=False, all=False))
+    said = capsys.readouterr().out
+    assert "status: degraded" in said and "does not answer" in said

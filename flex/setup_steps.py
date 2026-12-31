@@ -341,9 +341,95 @@ def resume() -> dict:
         raise Stop("The parts are not all here yet. Fetch them first.")
     if _reads_sessions():
         return start()
-    entries = [path for path in _entries().values() if path]
-    _start_again(entries)
+    from flex import cli, setup_search
+    cli._install_systemd() or cli._install_launchd() or cli._install_windows()     # written anew: what a service runs may differ now
+    setup_search.install(say=say)
     return {"running": services()}
+
+
+# ── Taking flex off ──────────────────────────────────────────────────────
+
+
+def _program() -> dict | None:
+    """The flex that uv keeps, as uv tells of it."""
+    uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / ("uv.exe" if sys.platform == "win32" else "uv"))
+    try:
+        listed = subprocess.run([uv, "tool", "list"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {"uv": uv} if re.search(r"^getflex ", listed, re.M) else None
+
+
+def _our_skills() -> tuple[list[Path], list[Path]]:
+    """The skills that setup copied for Claude Code: those still as it wrote them, and those a person changed since."""
+    from flex.cli import CLAUDE_DIR, PKG_ROOT
+    ours, theirs = [], []
+    for source in sorted((PKG_ROOT / "ai" / "skills").iterdir()):
+        copy = CLAUDE_DIR / "skills" / source.name
+        if copy.is_symlink() or not (copy / "SKILL.md").is_file():
+            continue
+        files = {p.relative_to(copy) for p in copy.rglob("*") if p.is_file()}
+        written = {p.relative_to(source) for p in source.rglob("*") if p.is_file()}
+        same = files <= written and all((copy / f).read_bytes().replace(b"\r\n", b"\n") == (source / f).read_bytes().replace(b"\r\n", b"\n") for f in files)
+        (ours if same else theirs).append(copy)
+    return ours, theirs
+
+
+def _made_again() -> list[Path]:
+    """What setup fetched or worked out, and would fetch or work out again. Never a database."""
+    from flex.onnx.fetch import MODEL_SUBDIR
+    home = flex_home()
+    return [p for p in (home / "parts", home / "models" / MODEL_SUBDIR, home / "scip", home / "qdrant") if p.is_dir() and not p.is_symlink()]
+
+
+def _tool_entry(take: bool = False) -> bool:
+    """Whether Claude Code's own file names flex's server; with take, that entry goes and everything else stays."""
+    from flex import cli
+    try:
+        data = json.loads(cli.CLAUDE_JSON.read_text(encoding="utf-8"))
+        ours = "7134" in str(data.get("mcpServers", {}).get("flex", {}).get("url", ""))
+    except (OSError, ValueError, AttributeError):
+        return False
+    if ours and take:
+        del data["mcpServers"]["flex"]
+        cli._safe_write(cli.CLAUDE_JSON, json.dumps(data, indent=2) + "\n")
+    return ours
+
+
+def remove(yes: bool = False) -> dict:
+    """Take off all that setup added, and leave the person's history where it is. Without --yes it only says what that is."""
+    if found := [i for i in _own_code() if i["own_code"]]:
+        raise Stop(f"flex runs on this computer from its own code, {found[0]['flex']}. Nothing was stopped or changed.")
+    from flex import setup_search
+    if setup_search.made_by_a_person():
+        raise Stop("a service of flex's name was made by somebody here, and not by setup, so this is left to them. Nothing was stopped or changed.")
+    skills, changed_skills = _our_skills()
+    again, entries, program, tool = _made_again(), sorted(_entries()), _program(), _tool_entry()
+    stays = {"history": str(flex_home()) if flex_home().is_dir() else None, "skills_changed_by_you": [str(p) for p in changed_skills],
+             "claude_code": "how long it keeps sessions stays as it is set in its settings.json"}
+    what = {"services": entries, "tool_in_claude_code": tool, "skills": [str(p) for p in skills], "folders": [str(p) for p in again],
+            "program": bool(program)}
+    if not yes:
+        return {"would_remove": what, "stays": stays}
+    from flex import cli
+    if sys.platform == "win32":
+        from flex import windows_tasks
+        windows_tasks.end()
+    _stop_services(remove=True)
+    cli._kill_pid_services()
+    _tool_entry(take=True)
+    for folder in (*skills, *again):
+        shutil.rmtree(folder)
+    if program:
+        command = [program["uv"], "tool", "uninstall", "getflex"]
+        if sys.platform == "win32" and "getflex" in Path(sys.executable).parts:     # Windows deletes no program that runs
+            subprocess.Popen(["cmd", "/c", "timeout /t 5 /nobreak >nul & " + subprocess.list2cmdline(command)],
+                             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, close_fds=True)
+        else:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=300)
+            if done.returncode:
+                raise Stop(f"all but the program was taken off: {(done.stderr or done.stdout).strip()[-300:]}")
+    return {"removed": what, "stays": stays}
 
 
 def _reads_sessions() -> bool:
@@ -514,7 +600,7 @@ def keep(yes: bool = False) -> dict:
     return first_history.keep(yes)
 
 
-STEPS = {f.__name__: f for f in (look, aside, pause, resume, fetch, start, keep, status)}
+STEPS = {f.__name__: f for f in (look, aside, pause, resume, fetch, start, keep, status, remove)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -522,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     steps = parser.add_subparsers(dest="step", required=True)
     for name in STEPS:
         step = steps.add_parser(name)
-        if name in ("aside", "keep"):
+        if name in ("aside", "keep", "remove"):
             step.add_argument("--yes", action="store_true")
         if name == "start":
             step.add_argument("--prompt-history", action=argparse.BooleanOptionalAction, default=None)

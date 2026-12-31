@@ -39,6 +39,20 @@ def _fmt_age(seconds: int | None) -> str:
     return f"{seconds // 86400}d"
 
 
+def server_state(port: int = 7134) -> dict:
+    """Whether the server that agents talk to answers. A database can be fresh while nobody is able to ask it."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10) as reply:
+            reply.read()
+        return {"answers": True}
+    except OSError as error:            # an answer that says no, such as 500, is an HTTPError and so one of these
+        return {"answers": False, "why": str(getattr(error, "reason", error)),
+                "next": "flex setup start starts it again; its log is in " + str(Path(os.environ.get("FLEX_HOME", Path.home() / ".flex")) / "logs")
+                + (" or in journalctl --user -u flex-mcp" if sys.platform == "linux" else "")}
+
+
 def not_followed() -> list[str]:
     """What the worker says about each folder it could not watch, and what that means for a person."""
     status = Path(os.environ.get("FLEX_HOME", Path.home() / ".flex")) / "lifecycle-status.json"
@@ -59,19 +73,19 @@ def refresh_problem(cell: dict, state: dict | None = None) -> dict | None:
     if raw_status.startswith("error"):
         severity = "error"
         reason = raw_status
-        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
+        next_step = f"{sys.executable} -P -m flex.refresh --databases {cell['name']}"
     elif status == "stale-running":
         severity = "error"
         reason = "running marker exceeded stale window"
-        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
+        next_step = f"{sys.executable} -P -m flex.refresh --databases {cell['name']}"
     elif status == "never-run":
         severity = "warning"
         reason = "registered refresh has never completed"
-        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
+        next_step = f"{sys.executable} -P -m flex.refresh --databases {cell['name']}"
     elif status == "overdue":
         severity = "warning"
         reason = "last refresh is older than interval"
-        next_step = f"{sys.executable} -m flex.refresh --databases {cell['name']}"
+        next_step = f"{sys.executable} -P -m flex.refresh --databases {cell['name']}"
     else:
         return None
 
@@ -245,7 +259,7 @@ def watch_problem(cell: dict, worker: dict | None = None, state: dict | None = N
         return record(
             "watch-stale-running",
             "watch refresh running marker exceeded stale window",
-            f"{sys.executable} -m flex.refresh --databases {name}",
+            f"{sys.executable} -P -m flex.refresh --databases {name}",
         )
     if worker.get("known") and worker.get("active") is False:
         return record(
@@ -258,7 +272,7 @@ def watch_problem(cell: dict, worker: dict | None = None, state: dict | None = N
         return record(
             "watch-refresh-error",
             raw_status,
-            f"{sys.executable} -m flex.refresh --databases {name}",
+            f"{sys.executable} -P -m flex.refresh --databases {name}",
         )
     return None
 

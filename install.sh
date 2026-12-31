@@ -4,6 +4,7 @@
 #   curl -fsSL https://getflex.dev/install.sh | sh
 #   curl -fsSL https://getflex.dev/install.sh | sh -s -- --set-aside     an older flex is stopped and its folder renamed
 #   curl -fsSL https://getflex.dev/install.sh | sh -s -- --modal         with what embedding on a Modal account needs
+#   curl -fsSL https://getflex.dev/install.sh | sh -s -- --uninstall     flex is taken off; its databases stay
 #
 # It asks nothing and reads no session. What comes after is flex setup, which an agent goes through with the person:
 # getflex.dev/setup. A flex that runs from its own code is left alone.
@@ -15,12 +16,14 @@ set -eu
 main() {
     UV_VERSION=0.14.0
     SITE="${FLEX_SITE:-https://getflex.dev}"
-    SET_ASIDE=0 EXTRA=""
+    SET_ASIDE=0 UNINSTALL=0 EXTRA=""
     for word in "$@"; do
         case "$word" in
             --set-aside) SET_ASIDE=1 ;;
             --modal) EXTRA="[modal]" ;;
-            *) fail "this installer does not know $word" ;;
+            --uninstall) UNINSTALL=1 ;;
+            claude-code) ;;         # the line that flex gave until version 0.60 ended with it
+            *) fail "this installer does not know $word. Without it, the line is:  curl -fsSL https://getflex.dev/install.sh | sh" ;;
         esac
     done
 
@@ -57,8 +60,13 @@ main() {
     get "$SITE/releases/$WHEEL.sha256" "$TMP/sha256"
     check "$TMP/$WHEEL" "$(cut -c1-64 "$TMP/sha256")"
 
-    # What is here is looked at by the new flex, before anything of it is installed.
-    step() { "$UV" run --quiet --no-project --python 3.12 --with "$TMP/$WHEEL" python -m flex.setup_steps "$@"; }
+    # What is here is looked at by the new flex, before anything of it is installed. -P: a json.py in this folder is not Python's.
+    step() { "$UV" run --quiet --no-project --python 3.12 --with "$TMP/$WHEEL" python -P -m flex.setup_steps "$@"; }
+    if [ "$UNINSTALL" = 1 ]; then
+        DONE="$(step remove --yes)" || fail "$DONE"
+        say "flex is taken off. What it held is still in ${FLEX_HOME:-$HOME/.flex}: delete that folder to be rid of it too"
+        return
+    fi
     SEEN="$(step look)" || fail "$SEEN"
     case "$SEEN" in
         *'"next": "stop: '*) fail "$(printf '%s' "$SEEN" | sed 's/.*"next": "stop: \([^"]*\)".*/\1/'). Nothing was installed." ;;

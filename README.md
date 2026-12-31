@@ -66,6 +66,21 @@ embed a long history on your own Modal account. Other people who sign in to the 
 computer cannot ask it: the tool answers only a program that shows the key in
 `~/.flex/tool-key`, which only you can read.
 
+Deleting a session's file does not take it out of flex, and there is no command yet that
+forgets a single session. Deleting `~/.flex/` forgets everything.
+
+### taking flex off
+
+```bash
+flex setup remove             # says what it would take off, and what stays
+flex setup remove --yes       # takes it off
+```
+
+It stops and removes flex's services, its tool in Claude Code, its skills, what it
+downloaded and the program itself. Your history stays in `~/.flex/`, for you to keep or
+delete. Where the `flex` command no longer works, the installer does the same:
+`curl -fsSL https://getflex.dev/install.sh | sh -s -- --uninstall`.
+
 ## three families
 
 | | you point it at | an agent can ask |

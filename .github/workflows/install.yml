@@ -53,6 +53,10 @@ jobs:
           python -m http.server 8000 -d site > /dev/null 2>&1 &
           for i in $(seq 1 20); do curl -fsS "$FLEX_SITE/releases/latest.txt" && break; sleep 1; done
 
+      - name: Scripts of the person's own in the home folder, with ordinary names
+        run: |
+          for name in json queue calendar mcp logging types; do echo 'raise SystemExit("the wrong file was loaded")' > ~/$name.py; done
+
       - name: Install (Mac and Linux)
         if: runner.os != 'Windows'
         run: curl -fsSL "$FLEX_SITE/install.sh" | sh
@@ -167,3 +171,35 @@ jobs:
           python -c "import json; s=json.load(open('status.json')); assert s['ok'] and all(s['running'].values()), s"
           flexsql claude_code "SELECT t.content FROM keyword('gift card') k JOIN transcript t ON t.id=k.id LIMIT 3" | grep rounded
           python run_families.py --live repos
+
+      - name: Health tells a server that is down
+        if: runner.os == 'Linux'
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          flex health | tee health.txt; grep -q 'server: answers' health.txt
+          systemctl --user stop flex-mcp; flex health | tee health.txt; grep -q 'does not answer' health.txt; grep -q degraded health.txt
+          systemctl --user start flex-mcp
+
+      - name: Taken off with the installer (Mac and Linux)
+        if: runner.os != 'Windows'
+        run: |
+          ~/.local/bin/flex setup remove
+          curl -fsSL "$FLEX_SITE/install.sh" | sh -s -- --uninstall
+
+      - name: Taken off with the installer (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $site = Start-Process python -ArgumentList '-m','http.server','8000','-d','site' -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          & ([scriptblock]::Create((irm "$env:FLEX_SITE/install.ps1"))) -Uninstall
+          Stop-Process $site
+          if (schtasks /Query /FO CSV | Select-String '\\flex\\') { throw 'a task is still there' }
+
+      - name: Nothing of flex runs, and the history is still there
+        run: |
+          sleep 15
+          for port in 7134 7341; do if curl -s -m 5 -o /dev/null http://127.0.0.1:$port/; then echo "port $port still answers"; exit 1; fi; done
+          ls ~/.config/systemd/user/flex* ~/Library/LaunchAgents/dev.getflex* ~/.local/bin/flex ~/.local/bin/flex.exe ~/.claude/skills/flex ~/.flex/parts 2>/dev/null && exit 1
+          python -c "import json,pathlib; p=pathlib.Path.home()/'.claude.json'; assert 'flex' not in json.loads(p.read_text()).get('mcpServers',{})"
+          python -c "import sqlite3,pathlib; db=sqlite3.connect(pathlib.Path.home()/'.flex/registry.db'); p=db.execute(\"SELECT path FROM cells WHERE name='claude_code'\").fetchone()[0]; n=sqlite3.connect(p).execute('SELECT count(*) FROM _raw_chunks').fetchone()[0]; print(n,'rows are kept'); assert n"

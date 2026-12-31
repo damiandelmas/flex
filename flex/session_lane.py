@@ -131,7 +131,7 @@ class SessionLane:
     def _start_child(self):
         with open(self.log_path, "a") as log:
             self.proc = subprocess.Popen(
-                [sys.executable, "-m", "flex.session_lane", self.cell_path],
+                [sys.executable, "-P", "-m", "flex.session_lane", self.cell_path],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
                 start_new_session=True, env={**os.environ, "FLEX_EMBED_SERVICE_ONLY": "1"})
         self.started = self.now()

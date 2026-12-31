@@ -94,4 +94,6 @@ Say what still works before you say what does not.
 | `searches_by_meaning` is `sqlite-vec` | Qdrant could not be started here, so SQLite's own engine searches: the same answers, slower on a long history |
 | a part under `running` is false | Run `flex setup start` again. If it stays so, tell them what `why` says |
 | the disk is too small | Say how much is needed and how much is free, and stop |
-| they change their mind | Stop. Say what is there and what you will remove, and remove it when they say yes. Their history in `~/.flex` stays unless they ask for that too |
+| they change their mind | Stop. `flex setup remove` says what it would take off and what stays: tell them that, and run it with `--yes` when they say yes. Their history in `~/.flex` stays; delete that folder only if they ask for that too |
+| flex was removed by hand and its services keep failing | Run the installer again with `| sh -s -- --uninstall`, or on Windows with `-Uninstall`. It takes off what is left |
+| they want one session out of flex | It cannot be done yet, and deleting the session's file does not do it. Say so plainly. If a password was in it, advise them to change the password |

@@ -154,7 +154,9 @@ def test_installing_again_reads_no_sessions_that_nobody_agreed_to(stranger, caps
     did = []
     monkeypatch.setattr(steps, "_fetched", lambda: True)
     monkeypatch.setattr(steps, "start", lambda: did.append("start") or {})
-    monkeypatch.setattr(steps, "_start_again", lambda entries: did.append("again"))
+    from flex import cli, setup_search
+    monkeypatch.setattr(cli, "_install_systemd", lambda: did.append("again") or True)
+    monkeypatch.setattr(setup_search, "install", lambda say: True)
     monkeypatch.setattr(steps, "services", lambda: {"worker": True})
     answer(capsys, "resume")
     assert did == (["start"] if begun else ["again"])
@@ -209,3 +211,66 @@ def test_a_macs_placeholder_is_no_git(monkeypatch, system, path, tools, there):
     assert steps.has_git() is there
     assert all(line[0] == "xcode-select" for line in asked)     # git itself would open Apple's window
     assert steps.git_command() == "xcode-select --install" if system == "darwin" else "git" in steps.git_command()
+
+
+@pytest.fixture
+def set_up(stranger, monkeypatch):
+    """What a finished setup leaves behind, with nothing that runs."""
+    import shutil
+
+    from flex import cli, setup_search
+    from flex.onnx.fetch import MODEL_SUBDIR
+
+    home = stranger / ".flex"
+    for name in ("cells", "parts", f"models/{MODEL_SUBDIR}", "models/mine", "scip", "qdrant", "logs"):
+        (home / name).mkdir(parents=True)
+        (home / name / "file").write_text("x")
+    with sqlite3.connect(home / "registry.db") as db:
+        db.execute("CREATE TABLE settings(name TEXT)")
+    monkeypatch.setattr(cli, "CLAUDE_DIR", stranger / ".claude")
+    monkeypatch.setattr(cli, "CLAUDE_JSON", stranger / ".claude.json")
+    monkeypatch.setattr(cli, "_kill_pid_services", lambda: None)
+    monkeypatch.setattr(setup_search, "made_by_a_person", lambda: False)
+    monkeypatch.setattr(steps, "_program", lambda: None)
+    cli.CLAUDE_JSON.write_text(json.dumps({"mcpServers": {"flex": {"url": "http://localhost:7134/mcp/"}, "other": {"url": "x"}}, "projects": {"a": 1}}))
+    for name in ("flex", "flex-ledger", "flex-code"):
+        shutil.copytree(cli.PKG_ROOT / "ai" / "skills" / name, stranger / ".claude" / "skills" / name)
+    (stranger / ".claude" / "skills" / "flex-code" / "SKILL.md").write_text("mine")
+    (stranger / ".claude" / "skills" / "own").mkdir()
+    monkeypatch.setattr(steps, "_stop_services", lambda remove: [])
+    return stranger
+
+
+def _files(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def test_asking_what_removing_would_do_changes_nothing(set_up, capsys):
+    before = _files(set_up)
+    said = answer(capsys, "remove")
+    assert said["would_remove"]["tool_in_claude_code"] and len(said["would_remove"]["skills"]) == 2
+    assert _files(set_up) == before
+
+
+def test_removing_takes_what_setup_added_and_leaves_the_history(set_up, capsys):
+    said = answer(capsys, "remove", "--yes")
+    left = _files(set_up)
+    assert {n for n in left if n.startswith(".flex/")} == {".flex/cells/file", ".flex/logs/file", ".flex/models/mine/file", ".flex/registry.db"}
+    assert json.loads(left[".claude.json"]) == {"mcpServers": {"other": {"url": "x"}}, "projects": {"a": 1}}
+    assert left[".claude/skills/flex-code/SKILL.md"] == b"mine" and said["stays"]["skills_changed_by_you"]
+    assert not (set_up / ".claude/skills/flex").exists() and (set_up / ".claude/skills/own").is_dir()
+    assert answer(capsys, "remove", "--yes")["removed"]["folders"] == []         # a second time finds nothing and does no harm
+
+
+def test_a_flex_whose_program_is_gone_can_still_be_taken_off(set_up, capsys, monkeypatch):
+    """uv tool uninstall leaves the services, whose Python then answers nothing."""
+    monkeypatch.setattr(steps, "installs", lambda: [{"python": "gone", "started_by": ["flex-mcp.service"], "flex": None, "own_code": None}])
+    assert answer(capsys, "remove", "--yes")["ok"]
+
+
+def test_removing_leaves_a_flex_that_runs_from_its_own_code(set_up, capsys, monkeypatch):
+    monkeypatch.setattr(steps, "installs", lambda: [{"python": "p", "started_by": ["flex"], "flex": "/code/flex", "own_code": True}])
+    monkeypatch.setattr(steps, "_stop_services", lambda remove: pytest.fail("a service would have been stopped"))
+    before = _files(set_up)
+    assert not answer(capsys, "remove", "--yes")["ok"]
+    assert _files(set_up) == before

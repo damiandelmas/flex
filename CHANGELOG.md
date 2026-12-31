@@ -4,7 +4,21 @@ Public changes to **flex** ([getflex.dev](https://getflex.dev)).
 
 ---
 
-## 0.60.0 — not yet released
+## 0.60.1 — 31 December 2026
+
+Repairs to 0.60.0. Run the installer again to get them; everything flex holds stays.
+
+- A script in your home folder with an ordinary name, such as `json.py`, `queue.py` or `calendar.py`, stopped flex's server for good after a restart. Nothing in that folder changes what flex loads any more.
+- On a computer with 6 or 8 GB of memory, flex held its own server below what the embedding model needs, so no message ever got a vector. It is given what it needs.
+- `flex setup remove` takes flex off and leaves your history. The installer does the same with `--uninstall`.
+- `flex health` asks the server, and says when it does not answer.
+- `flex search` with plain words looks for them, and an error ends with exit code 1.
+- A search by meaning before the first vectors are made says that they are still being made.
+- The install line that ended in `claude-code` works again, and an interrupted command says how to go on with that same command.
+
+---
+
+## 0.60.0 — 30 December 2026
 
 **This version breaks with earlier ones and starts fresh.** Setup stops an older flex, renames its folder to `~/.flex-before-<version>` and leaves everything in it as it was. Nothing is converted. Sessions that Claude Code still has are read again; what only the older folder has stays there.
 

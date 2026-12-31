@@ -344,7 +344,7 @@ class LocalLifecycle:
         # is one small result envelope; provider prints can be read in this log.
         with (logs / f"{key}.log").open("a") as log:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "flex.lifecycle_jobs"], stdin=subprocess.PIPE,
+                [sys.executable, "-P", "-m", "flex.lifecycle_jobs"], stdin=subprocess.PIPE,
                 stdout=log, stderr=log, text=True, start_new_session=True,
                 env={**os.environ, "FLEX_EMBED_SERVICE_ONLY": "1"},
             )

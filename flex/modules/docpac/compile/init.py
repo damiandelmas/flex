@@ -662,7 +662,7 @@ def main():
     print("Building similarity graph...")
     db.commit()  # flush before subprocess
     result = subprocess.run([
-        sys.executable, '-m', 'flex.manage.meditate',
+        sys.executable, '-P', '-m', 'flex.manage.meditate',
         '--cell', db_path,
         '--threshold', str(args.threshold),
     ], capture_output=True, text=True)
